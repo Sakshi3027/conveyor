@@ -52,6 +52,8 @@ pub struct Job {
     pub step: Option<String>,
     #[serde(skip)]
     pub trace_context: Option<String>,
+    pub result: Option<serde_json::Value>,
+    pub cancel_requested_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

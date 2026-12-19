@@ -165,21 +165,49 @@ pub async fn list(
     Ok(jobs)
 }
 
-/// only a job nobody has picked up yet can be cancelled. a running job
-/// would need to cooperate, and we don't pretend otherwise.
+/// a queued job is cancelled on the spot. a running one gets a cancel request:
+/// its worker hears about it over LISTEN, tells the handler to stop, and marks
+/// it cancelled once the handler has let go. anything already finished is left alone.
 pub async fn cancel(pool: &PgPool, id: Uuid) -> Result<Job, StoreError> {
     let job = sqlx::query_as::<_, Job>(
-        "update jobs set state = 'cancelled', finished_at = now(), updated_at = now()
-         where id = $1 and state = 'queued'
+        "update jobs set
+            state = case when state = 'running' then state else 'cancelled'::job_state end,
+            finished_at = case when state = 'running' then finished_at else now() end,
+            cancel_requested_at = case when state = 'running' then now() end,
+            updated_at = now()
+         where id = $1 and state in ('queued', 'blocked', 'running')
          returning *",
     )
     .bind(id)
     .fetch_optional(pool)
     .await?;
     match job {
-        Some(j) => Ok(j),
+        Some(j) => {
+            if j.state == JobState::Running {
+                sqlx::query("select pg_notify('conveyor_cancel', $1)")
+                    .bind(id.to_string())
+                    .execute(pool)
+                    .await?;
+            }
+            Ok(j)
+        }
         None => Err(StoreError::WrongState(get(pool, id).await?.state)),
     }
+}
+
+/// the handler stopped because it was asked to
+pub async fn finish_cancelled(pool: &PgPool, id: Uuid, lease: Uuid) -> Result<bool, StoreError> {
+    let r = sqlx::query(
+        "update jobs set state = 'cancelled', finished_at = now(), updated_at = now(),
+                last_error = 'cancelled while running',
+                locked_by = null, lease_id = null, lease_expires_at = null
+         where id = $1 and lease_id = $2 and state = 'running'",
+    )
+    .bind(id)
+    .bind(lease)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
 }
 
 /// grab up to `limit` due jobs. skip locked means two workers polling at the
@@ -224,14 +252,28 @@ pub async fn claim(
 /// false means we no longer held the lease: someone else owns the job now,
 /// so whatever we did doesn't get recorded
 pub async fn complete(pool: &PgPool, id: Uuid, lease: Uuid) -> Result<bool, StoreError> {
+    let mut conn = pool.acquire().await?;
+    complete_on(&mut conn, id, lease, None).await
+}
+
+/// complete on a connection you hold, so the completion can share a
+/// transaction with the handler's own writes (see JobCtx::transaction)
+pub async fn complete_on(
+    conn: &mut PgConnection,
+    id: Uuid,
+    lease: Uuid,
+    result: Option<&serde_json::Value>,
+) -> Result<bool, StoreError> {
     let r = sqlx::query(
         "update jobs set state = 'succeeded', finished_at = now(), updated_at = now(),
+                result = $3,
                 locked_by = null, lease_id = null, lease_expires_at = null, last_error = null
          where id = $1 and lease_id = $2 and state = 'running'",
     )
     .bind(id)
     .bind(lease)
-    .execute(pool)
+    .bind(result)
+    .execute(&mut *conn)
     .await?;
     Ok(r.rows_affected() == 1)
 }
@@ -273,16 +315,56 @@ pub async fn heartbeat(
     lease: Uuid,
     extend: Duration,
 ) -> Result<bool, StoreError> {
-    let r = sqlx::query(
+    Ok(heartbeat_status(pool, id, lease, extend).await? != Beat::Lost)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beat {
+    Held,
+    /// still ours, but someone asked for it to stop
+    CancelRequested,
+    Lost,
+}
+
+pub async fn heartbeat_status(
+    pool: &PgPool,
+    id: Uuid,
+    lease: Uuid,
+    extend: Duration,
+) -> Result<Beat, StoreError> {
+    let row: Option<(bool,)> = sqlx::query_as(
         "update jobs set lease_expires_at = now() + $3 * interval '1 millisecond'
-         where id = $1 and lease_id = $2 and state = 'running'",
+         where id = $1 and lease_id = $2 and state = 'running'
+         returning cancel_requested_at is not null",
     )
     .bind(id)
     .bind(lease)
     .bind(extend.as_millis() as i64)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(r.rows_affected() == 1)
+    Ok(match row {
+        None => Beat::Lost,
+        Some((true,)) => Beat::CancelRequested,
+        Some((false,)) => Beat::Held,
+    })
+}
+
+/// results of the steps this job depends on, keyed by step name
+pub async fn parent_results(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, StoreError> {
+    let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+        "select p.step, p.result from job_deps d join jobs p on p.id = d.depends_on
+         where d.job_id = $1 and p.step is not null",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(k, v)| (k, v.unwrap_or(serde_json::Value::Null)))
+        .collect())
 }
 
 /// jobs whose worker stopped heartbeating (crashed, got partitioned, froze).
@@ -290,8 +372,10 @@ pub async fn heartbeat(
 pub async fn reap_expired(pool: &PgPool) -> Result<u64, StoreError> {
     let r = sqlx::query(
         "update jobs set
-            state = case when attempts >= max_attempts then 'dead'::job_state else 'queued' end,
-            finished_at = case when attempts >= max_attempts then now() end,
+            state = case when cancel_requested_at is not null then 'cancelled'::job_state
+                         when attempts >= max_attempts then 'dead'::job_state else 'queued' end,
+            finished_at = case when cancel_requested_at is not null or attempts >= max_attempts
+                               then now() end,
             run_at = now(),
             last_error = 'lease expired, ' || coalesce(locked_by, 'worker') || ' went away',
             locked_by = null, lease_id = null, lease_expires_at = null, updated_at = now()
@@ -352,8 +436,10 @@ pub async fn stats(pool: &PgPool) -> Result<Vec<QueueStats>, StoreError> {
 pub async fn release_worker(pool: &PgPool, worker: &str) -> Result<u64, StoreError> {
     let r = sqlx::query(
         "update jobs set
-            state = case when attempts >= max_attempts then 'dead'::job_state else 'queued' end,
-            finished_at = case when attempts >= max_attempts then now() end,
+            state = case when cancel_requested_at is not null then 'cancelled'::job_state
+                         when attempts >= max_attempts then 'dead'::job_state else 'queued' end,
+            finished_at = case when cancel_requested_at is not null or attempts >= max_attempts
+                               then now() end,
             run_at = now(), last_error = 'worker shut down mid job',
             locked_by = null, lease_id = null, lease_expires_at = null, updated_at = now()
          where state = 'running' and locked_by = $1",
