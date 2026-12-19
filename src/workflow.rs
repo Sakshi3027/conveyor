@@ -166,6 +166,36 @@ pub async fn create(pool: &PgPool, new: &NewWorkflow) -> Result<WorkflowView, St
     get(pool, wf.id).await
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct WorkflowSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub state: String,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub steps: i64,
+    pub done: i64,
+}
+
+/// newest first, with how far along each one is
+pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<WorkflowSummary>, StoreError> {
+    Ok(sqlx::query_as::<_, WorkflowSummary>(
+        "select w.id, w.name, w.state, w.created_at, w.finished_at,
+                count(s.id) as steps,
+                count(s.id) filter (where s.state in ('succeeded', 'dead', 'cancelled')) as done
+         from workflows w
+         left join (select id, workflow_id, state from jobs
+                    union all
+                    select id, workflow_id, state from jobs_history) s on s.workflow_id = w.id
+         group by w.id
+         order by w.created_at desc
+         limit $1",
+    )
+    .bind(limit.clamp(1, 200))
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<WorkflowView, StoreError> {
     let workflow = sqlx::query_as::<_, Workflow>("select * from workflows where id = $1")
         .bind(id)

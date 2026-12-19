@@ -31,7 +31,7 @@ pub fn router(pool: PgPool, metrics: PrometheusHandle) -> Router {
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/retry", post(retry))
         .route("/queues", get(queues))
-        .route("/workflows", post(create_workflow))
+        .route("/workflows", post(create_workflow).get(list_workflows))
         .route("/workflows/{id}", get(get_workflow))
         .route("/limits", get(list_limits))
         .route("/limits/{kind}", put(put_limit).delete(delete_limit))
@@ -185,4 +185,11 @@ async fn delete_limit(
 ) -> Result<StatusCode, StoreError> {
     limits::delete(&pool, &kind).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_workflows(
+    State(pool): State<PgPool>,
+    Query(p): Query<ListParams>,
+) -> Result<Json<Vec<workflow::WorkflowSummary>>, StoreError> {
+    Ok(Json(workflow::list(&pool, p.limit.unwrap_or(30)).await?))
 }
