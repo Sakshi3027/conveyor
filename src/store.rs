@@ -494,3 +494,28 @@ pub async fn sample_depth(pool: PgPool, every: Duration) {
         }
     }
 }
+
+/// complete many jobs in one statement. returns the ids that were still ours;
+/// any job missing from the result had lost its lease.
+pub async fn complete_many(
+    pool: &PgPool,
+    done: &[(Uuid, Uuid, Option<serde_json::Value>)],
+) -> Result<Vec<Uuid>, StoreError> {
+    let ids: Vec<Uuid> = done.iter().map(|d| d.0).collect();
+    let leases: Vec<Uuid> = done.iter().map(|d| d.1).collect();
+    let results: Vec<Option<&serde_json::Value>> = done.iter().map(|d| d.2.as_ref()).collect();
+    let ok = sqlx::query_scalar(
+        "update jobs j set state = 'succeeded', finished_at = now(), updated_at = now(),
+                result = c.result,
+                locked_by = null, lease_id = null, lease_expires_at = null, last_error = null
+         from unnest($1::uuid[], $2::uuid[], $3::jsonb[]) as c(id, lease, result)
+         where j.id = c.id and j.lease_id = c.lease and j.state = 'running'
+         returning j.id",
+    )
+    .bind(&ids)
+    .bind(&leases)
+    .bind(&results)
+    .fetch_all(pool)
+    .await?;
+    Ok(ok)
+}
