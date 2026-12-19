@@ -266,6 +266,9 @@ async fn listen(pool: PgPool, queue: String, wake: Arc<Notify>) {
 /// every worker runs one of these. the update is a single statement, so it
 /// doesn't matter that several processes reap at once.
 async fn reaper(pool: PgPool, every: Duration) {
+    // register at zero so the first reap shows up in increase()/rate().
+    // a counter that appears already at 3 looks like no change to prometheus
+    metrics::counter!("conveyor_jobs_reaped_total").increment(0);
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
