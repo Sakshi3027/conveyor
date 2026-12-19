@@ -5,20 +5,116 @@ use futures::future::BoxFuture;
 use sqlx::postgres::PgListener;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
+use uuid::Uuid;
 
-/// what a handler gets: the job row as it was claimed, plus a token that fires
-/// if we lose the lease. a long handler should check it and stop early,
-/// because whatever it does after that point won't be recorded anyway.
+/// what a handler gets: the job row as it was claimed, and ways to cooperate
+/// with the queue.
+///
+/// - `lease_lost` fires if another worker now owns the job. whatever the
+///   handler does after that won't be recorded, so it should stop.
+/// - `cancel_requested` fires when someone cancels the job while it runs.
+/// - `set_result` stores a value on the job; workflow steps downstream can
+///   read it with `parent_results`.
+/// - `transaction` lets a handler write its own rows and mark the job done in
+///   one commit, which makes the effect happen exactly once even if the job
+///   runs twice (see the `transfer` demo handler).
 #[derive(Clone)]
 pub struct JobCtx {
     pub job: Job,
     pub lease_lost: CancellationToken,
+    pub cancel_requested: CancellationToken,
+    pool: PgPool,
+    lease: Uuid,
+    output: Arc<Mutex<Option<serde_json::Value>>>,
+    committed: Arc<AtomicBool>,
+}
+
+impl JobCtx {
+    pub fn should_stop(&self) -> bool {
+        self.lease_lost.is_cancelled() || self.cancel_requested.is_cancelled()
+    }
+
+    /// resolves when the handler should give up: lease lost or cancelled
+    pub async fn stopped(&self) {
+        tokio::select! {
+            _ = self.lease_lost.cancelled() => {}
+            _ = self.cancel_requested.cancelled() => {}
+        }
+    }
+
+    pub fn set_result(&self, value: serde_json::Value) {
+        *self.output.lock().unwrap() = Some(value);
+    }
+
+    pub async fn parent_results(&self) -> Result<HashMap<String, serde_json::Value>, JobError> {
+        store::parent_results(&self.pool, self.job.id)
+            .await
+            .map_err(|e| JobError::from(format!("reading parent results: {e}")))
+    }
+
+    /// a plain pooled connection, for handlers that talk to postgres
+    pub async fn connection(&self) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, JobError> {
+        self.pool
+            .acquire()
+            .await
+            .map_err(|e| JobError::from(format!("acquire: {e}")))
+    }
+
+    pub async fn transaction(&self) -> Result<JobTx, JobError> {
+        let tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| JobError::from(format!("begin: {e}")))?;
+        Ok(JobTx {
+            tx,
+            ctx: self.clone(),
+        })
+    }
+}
+
+/// a transaction that ends by marking the job succeeded. if we've lost the
+/// lease by then, the completion matches no row and everything the handler
+/// wrote in here is rolled back with it.
+pub struct JobTx {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    ctx: JobCtx,
+}
+
+impl JobTx {
+    pub fn conn(&mut self) -> &mut sqlx::PgConnection {
+        &mut self.tx
+    }
+
+    pub async fn commit(mut self, result: Option<serde_json::Value>) -> HandlerResult {
+        let ok = store::complete_on(
+            &mut self.tx,
+            self.ctx.job.id,
+            self.ctx.lease,
+            result.as_ref(),
+        )
+        .await
+        .map_err(|e| JobError::from(format!("complete: {e}")))?;
+        if !ok {
+            // dropping the transaction rolls it back
+            return Err(JobError::permanent(
+                "lost the lease before commit, nothing was applied",
+            ));
+        }
+        self.tx
+            .commit()
+            .await
+            .map_err(|e| JobError::from(format!("commit: {e}")))?;
+        self.ctx.committed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// a failed job is retried unless the handler says it's pointless
@@ -93,6 +189,9 @@ pub struct WorkerConfig {
     pub reap_interval: Duration,
     /// how long a busy worker waits to batch up claims
     pub claim_linger: Duration,
+    /// after a cancel request, how long a handler gets to stop on its own
+    /// before its task is aborted
+    pub cancel_grace: Duration,
 }
 
 impl Default for WorkerConfig {
@@ -106,9 +205,13 @@ impl Default for WorkerConfig {
             lease: Duration::from_secs(30),
             reap_interval: Duration::from_secs(5),
             claim_linger: Duration::from_millis(5),
+            cancel_grace: Duration::from_secs(5),
         }
     }
 }
+
+/// cancel tokens of the jobs this worker is running right now
+type Running = Arc<Mutex<HashMap<Uuid, CancellationToken>>>;
 
 pub struct Worker {
     pool: PgPool,
@@ -133,6 +236,7 @@ impl Worker {
         let slots = Arc::new(Semaphore::new(self.cfg.concurrency));
         let wake = Arc::new(Notify::new());
         let mut inflight = JoinSet::new();
+        let running: Running = Default::default();
         tracing::info!(worker = %self.cfg.id, queue = %self.cfg.queue, "worker started");
 
         // background helpers live exactly as long as this worker
@@ -144,6 +248,7 @@ impl Worker {
             self.pool.clone(),
             self.cfg.queue.clone(),
             wake.clone(),
+            running.clone(),
         )));
 
         while !shutdown.is_cancelled() {
@@ -184,14 +289,15 @@ impl Worker {
                                 .acquire_owned()
                                 .await
                                 .expect("semaphore closed");
-                            let (pool, registry, cfg, wake) = (
+                            let (pool, registry, cfg, wake, running) = (
                                 self.pool.clone(),
                                 self.registry.clone(),
                                 self.cfg.clone(),
                                 wake.clone(),
+                                running.clone(),
                             );
                             inflight.spawn(async move {
-                                execute(&pool, &registry, &cfg, job).await;
+                                execute(&pool, &registry, &cfg, &running, job).await;
                                 drop(permit);
                                 // a slot just opened up, go look for more work
                                 wake.notify_one();
@@ -233,9 +339,10 @@ impl Worker {
     }
 }
 
-/// LISTEN for ready jobs on our queue. reconnects if the connection drops;
-/// polling keeps things moving in the meantime.
-async fn listen(pool: PgPool, queue: String, wake: Arc<Notify>) {
+/// LISTEN for two things: jobs becoming ready on our queue, and cancel
+/// requests for jobs we're running. reconnects if the connection drops;
+/// polling and heartbeats keep things working in the meantime.
+async fn listen(pool: PgPool, queue: String, wake: Arc<Notify>, running: Running) {
     while !pool.is_closed() {
         let mut listener = match PgListener::connect_with(&pool).await {
             Ok(l) => l,
@@ -245,15 +352,31 @@ async fn listen(pool: PgPool, queue: String, wake: Arc<Notify>) {
                 continue;
             }
         };
-        if let Err(e) = listener.listen("conveyor_ready").await {
+        if let Err(e) = listener
+            .listen_all(["conveyor_ready", "conveyor_cancel"])
+            .await
+        {
             tracing::warn!(error = %e, "listen failed");
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
         loop {
             match listener.recv().await {
-                Ok(n) if n.payload() == queue => wake.notify_one(),
-                Ok(_) => {}
+                Ok(n) if n.channel() == "conveyor_ready" => {
+                    if n.payload() == queue {
+                        wake.notify_one()
+                    }
+                }
+                Ok(n) => {
+                    let token = n
+                        .payload()
+                        .parse::<Uuid>()
+                        .ok()
+                        .and_then(|id| running.lock().unwrap().get(&id).cloned());
+                    if let Some(t) = token {
+                        t.cancel();
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "listener dropped");
                     break;
@@ -284,21 +407,24 @@ async fn reaper(pool: PgPool, every: Duration) {
 }
 
 /// keeps the lease alive while the handler runs. heartbeats at a third of the
-/// lease so one slow round trip doesn't cost us the job.
+/// lease so one slow round trip doesn't cost us the job. also the fallback
+/// for cancel requests whose notification we missed.
 async fn heartbeat(
     pool: PgPool,
-    id: uuid::Uuid,
-    lease: uuid::Uuid,
+    id: Uuid,
+    lease: Uuid,
     ttl: Duration,
     lost: CancellationToken,
+    cancel: CancellationToken,
 ) {
     let mut tick = tokio::time::interval(ttl / 3);
     tick.tick().await;
     loop {
         tick.tick().await;
-        match store::heartbeat(&pool, id, lease, ttl).await {
-            Ok(true) => {}
-            Ok(false) => {
+        match store::heartbeat_status(&pool, id, lease, ttl).await {
+            Ok(store::Beat::Held) => {}
+            Ok(store::Beat::CancelRequested) => cancel.cancel(),
+            Ok(store::Beat::Lost) => {
                 tracing::warn!(%id, "lost lease, telling handler to stop");
                 lost.cancel();
                 return;
@@ -310,7 +436,13 @@ async fn heartbeat(
     }
 }
 
-async fn execute(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Job) {
+async fn execute(
+    pool: &PgPool,
+    registry: &Registry,
+    cfg: &WorkerConfig,
+    running: &Running,
+    job: Job,
+) {
     let span = tracing::info_span!(
         "job",
         otel.name = %format!("job {}", job.kind),
@@ -322,10 +454,26 @@ async fn execute(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
         job.outcome = tracing::field::Empty,
     );
     crate::telemetry::link_to_enqueuer(&span, job.trace_context.as_deref());
-    run_one(pool, registry, cfg, job).instrument(span).await
+    let id = job.id;
+    let cancel = CancellationToken::new();
+    // a cancel can land before we even start, the notification would be gone by then
+    if job.cancel_requested_at.is_some() {
+        cancel.cancel();
+    }
+    running.lock().unwrap().insert(id, cancel.clone());
+    run_one(pool, registry, cfg, job, cancel)
+        .instrument(span)
+        .await;
+    running.lock().unwrap().remove(&id);
 }
 
-async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Job) {
+async fn run_one(
+    pool: &PgPool,
+    registry: &Registry,
+    cfg: &WorkerConfig,
+    job: Job,
+    cancel: CancellationToken,
+) {
     let id = job.id;
     let kind = job.kind.clone();
     let queue = job.queue.clone();
@@ -351,8 +499,11 @@ async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
         lease,
         cfg.lease,
         lost.clone(),
+        cancel.clone(),
     )));
     let started = std::time::Instant::now();
+    let output = Arc::new(Mutex::new(None));
+    let committed = Arc::new(AtomicBool::new(false));
 
     let result = match registry.get(&kind) {
         // retrying won't make a handler appear
@@ -362,15 +513,29 @@ async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
         // run the handler in its own task so a panic shows up as a JoinError
         // instead of taking the worker down with it
         Some(h) => {
-            let fut = h(JobCtx {
+            let ctx = JobCtx {
                 job,
                 lease_lost: lost.clone(),
-            })
-            .in_current_span();
-            match tokio::spawn(fut).await {
-                Ok(r) => r,
-                Err(e) if e.is_panic() => Err("handler panicked".into()),
-                Err(e) => Err(format!("handler task failed: {e}").into()),
+                cancel_requested: cancel.clone(),
+                pool: pool.clone(),
+                lease,
+                output: output.clone(),
+                committed: committed.clone(),
+            };
+            let mut handler = AbortOnDrop(tokio::spawn(h(ctx).in_current_span()));
+            // a handler that ignores a cancel gets `cancel_grace` and then
+            // its task is aborted
+            let forced = async {
+                cancel.cancelled().await;
+                tokio::time::sleep(cfg.cancel_grace).await;
+            };
+            tokio::select! {
+                r = &mut handler.0 => match r {
+                    Ok(r) => r,
+                    Err(e) if e.is_panic() => Err("handler panicked".into()),
+                    Err(e) => Err(format!("handler task failed: {e}").into()),
+                },
+                _ = forced => Err(JobError::permanent("cancelled, handler didn't stop in time")),
             }
         }
     };
@@ -378,11 +543,29 @@ async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
     metrics::histogram!("conveyor_job_duration_seconds", "queue" => queue.clone(), "kind" => kind.clone())
         .record(started.elapsed().as_secs_f64());
 
-    let recorded = match &result {
-        Ok(()) => store::complete(pool, id, lease).await,
-        Err(err) => {
-            let delay = err.retry.then(|| cfg.backoff.delay(attempts));
-            store::fail(pool, id, lease, &err.message, delay).await
+    let result_value = output.lock().unwrap().take();
+    let cancelled = cancel.is_cancelled();
+    let recorded = if committed.load(Ordering::SeqCst) {
+        // the handler already marked it done inside its own transaction
+        Ok(true)
+    } else {
+        match &result {
+            // a handler that finished its work despite a cancel still finished
+            Ok(()) => {
+                let mut conn = match pool.acquire().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::error!(%id, error = %e, "no connection to record success");
+                        return;
+                    }
+                };
+                store::complete_on(&mut conn, id, lease, result_value.as_ref()).await
+            }
+            Err(_) if cancelled => store::finish_cancelled(pool, id, lease).await,
+            Err(err) => {
+                let delay = err.retry.then(|| cfg.backoff.delay(attempts));
+                store::fail(pool, id, lease, &err.message, delay).await
+            }
         }
     };
     let outcome = match (&result, &recorded) {
@@ -395,6 +578,7 @@ async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
             "lost_lease"
         }
         (Ok(()), _) => "succeeded",
+        (Err(_), _) if cancelled => "cancelled",
         (Err(err), _) => {
             tracing::info!(%id, %kind, attempts, error = %err.message, retry = err.retry, "job failed");
             "failed"
