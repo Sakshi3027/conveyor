@@ -1,4 +1,3 @@
-NOTICE:  truncate cascades to table "job_deps"
 enqueueing 10000 jobs
 jobs:              10000
 workers killed:    24 (kill -9)
