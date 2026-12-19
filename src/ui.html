@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>conveyor</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e4e3de;
+    --queued: #8a8a84; --running: #257de0; --succeeded: #1f9d6b; --dead: #d6453d;
+    --cancelled: #c98a12; --blocked: #b9b8b1; --accent: #1d1d1b;
+    font-family: ui-sans-serif, -apple-system, "Segoe UI", Inter, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141413; --panel: #1c1c1b; --ink: #ecebe6; --muted: #9a9993; --line: #2e2e2c;
+            --blocked: #5d5c57; --accent: #ecebe6; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-size: 14px; }
+  header { display: flex; align-items: baseline; gap: 14px; padding: 18px 28px 10px; }
+  header h1 { font-size: 20px; margin: 0; letter-spacing: -0.02em; }
+  header .live { color: var(--muted); font-size: 12px; }
+  header .live::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+                         background: var(--succeeded); margin-right: 6px; vertical-align: 1px; }
+  header .live.off::before { background: var(--dead); }
+  main { padding: 0 28px 40px; display: grid; gap: 18px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  .panel h2 { font-size: 13px; text-transform: lowercase; color: var(--muted); font-weight: 600; margin: 0 0 12px; }
+  table { border-collapse: collapse; width: 100%; }
+  th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; }
+  .muted { color: var(--muted); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; color: #fff; }
+  .pill.queued { background: var(--queued); } .pill.running { background: var(--running); }
+  .pill.succeeded { background: var(--succeeded); } .pill.dead { background: var(--dead); }
+  .pill.cancelled { background: var(--cancelled); } .pill.blocked { background: var(--blocked); color: var(--ink); }
+  .bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--line); min-width: 160px; }
+  .bar span { display: block; height: 100%; }
+  .bar span + span { margin-left: 2px; }
+  button { font: inherit; font-size: 12px; border: 1px solid var(--line); background: transparent; color: var(--ink);
+           border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  .tabs { display: flex; gap: 4px; margin-bottom: 12px; }
+  .tabs button { border-radius: 999px; }
+  .tabs button.on { background: var(--accent); color: var(--panel); border-color: var(--accent); }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 18px; }
+  @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+  .wf-row { cursor: pointer; } .wf-row:hover td { background: color-mix(in srgb, var(--line) 40%, transparent); }
+  .wf-row.sel td { background: color-mix(in srgb, var(--running) 10%, transparent); }
+  svg text { font-family: inherit; }
+  .err { color: var(--muted); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty { color: var(--muted); padding: 10px 0; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>conveyor</h1>
+  <span class="live" id="live">live</span>
+</header>
+<main>
+  <section class="panel">
+    <h2>queues</h2>
+    <table id="queues"></table>
+    <div class="legend" id="legend"></div>
+  </section>
+
+  <div class="grid2">
+    <section class="panel">
+      <h2>workflows</h2>
+      <table id="workflows"></table>
+    </section>
+    <section class="panel">
+      <h2 id="wf-title">pick a workflow</h2>
+      <div id="wf-graph"></div>
+    </section>
+  </div>
+  <section class="panel">
+    <div class="tabs" id="tabs">
+      <button data-t="dead" class="on">dead</button>
+      <button data-t="running">running</button>
+      <button data-t="queued">queued</button>
+      <button data-t="succeeded">recent</button>
+    </div>
+    <table id="jobs"></table>
+  </section>
+
+</main>
+
+<script>
+const STATES = ["queued", "running", "blocked", "succeeded", "dead", "cancelled"];
+const color = s => getComputedStyle(document.documentElement).getPropertyValue("--" + s).trim();
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const ago = t => {
+  if (!t) return "";
+  const s = (Date.now() - new Date(t)) / 1000;
+  if (s < 60) return Math.max(0, Math.round(s)) + "s ago";
+  if (s < 3600) return Math.round(s / 60) + "m ago";
+  return Math.round(s / 3600) + "h ago";
+};
+let tab = "dead", selected = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok && r.status !== 204) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+  return r.status === 204 ? null : r.json();
+}
+
+document.getElementById("legend").innerHTML =
+  STATES.map(s => `<span><i style="background:${color(s)}"></i>${s}</span>`).join("");
+
+async function drawQueues() {
+  const qs = await api("/queues");
+  const rows = qs.map(q => {
+    const total = STATES.reduce((a, s) => a + q[s], 0) || 1;
+    const bar = STATES.filter(s => q[s] > 0)
+      .map(s => `<span title="${s} ${q[s]}" style="width:${(100 * q[s] / total).toFixed(2)}%;background:${color(s)}"></span>`).join("");
+    return `<tr><td><b>${esc(q.queue)}</b></td>${STATES.map(s => `<td class="num">${q[s].toLocaleString()}</td>`).join("")}
+            <td><div class="bar">${bar}</div></td></tr>`;
+  });
+  document.getElementById("queues").innerHTML =
+    `<tr><th>queue</th>${STATES.map(s => `<th class="num">${s}</th>`).join("")}<th>mix</th></tr>` +
+    (rows.join("") || `<tr><td class="empty" colspan="8">no jobs yet</td></tr>`);
+}
+
+async function drawJobs() {
+  const jobs = await api(`/jobs?state=${tab}&limit=8`);
+  const action = j =>
+    j.state === "dead" ? `<button onclick="act('retry','${j.id}')">retry</button>` :
+    (j.state === "queued" || j.state === "running") ? `<button onclick="act('cancel','${j.id}')">cancel</button>` : "";
+  document.getElementById("jobs").innerHTML =
+    `<tr><th>id</th><th>queue</th><th>kind</th><th>state</th><th class="num">attempts</th><th>updated</th><th>last error</th><th></th></tr>` +
+    (jobs.map(j => `<tr>
+      <td class="mono">${j.id.slice(0, 8)}</td><td>${esc(j.queue)}</td><td>${esc(j.kind)}${j.step ? ` <span class="muted">· ${esc(j.step)}</span>` : ""}</td>
+      <td><span class="pill ${j.state}">${j.state}${j.cancel_requested_at && j.state === "running" ? " · stopping" : ""}</span></td>
+      <td class="num">${j.attempts}/${j.max_attempts}</td><td class="muted">${ago(j.updated_at)}</td>
+      <td class="err" title="${esc(j.last_error)}">${esc(j.last_error)}</td><td>${action(j)}</td></tr>`).join("") ||
+      `<tr><td class="empty" colspan="8">nothing ${tab}</td></tr>`);
+}
+
+async function act(what, id) {
+  try { await api(`/jobs/${id}/${what}`, {method: "POST"}); } catch (e) { alert(e.message); }
+  refresh();
+}
+
+async function drawWorkflows() {
+  const wfs = await api("/workflows?limit=12");
+  document.getElementById("workflows").innerHTML =
+    `<tr><th>name</th><th>state</th><th class="num">steps</th><th>started</th></tr>` +
+    (wfs.map(w => `<tr class="wf-row ${w.id === selected ? "sel" : ""}" onclick="pick('${w.id}')">
+      <td>${esc(w.name)} <span class="mono muted">${w.id.slice(0, 6)}</span></td>
+      <td><span class="pill ${w.state === "failed" ? "dead" : w.state}">${w.state}</span></td>
+      <td class="num">${w.done}/${w.steps}</td><td class="muted">${ago(w.created_at)}</td></tr>`).join("") ||
+      `<tr><td class="empty" colspan="4">no workflows yet</td></tr>`);
+  if (!selected && wfs.length) pick(wfs[0].id);
+}
+
+function pick(id) { selected = id; drawGraph(); drawWorkflows(); }
+
+// layered layout: a step's column is the length of the longest path to it
+async function drawGraph() {
+  if (!selected) return;
+  const w = await api(`/workflows/${selected}`);
+  const deps = w.graph || {};
+  const steps = Object.fromEntries(w.steps.map(s => [s.step, s]));
+  const depth = {};
+  const d = k => depth[k] ??= (deps[k] || []).length ? 1 + Math.max(...deps[k].map(d)) : 0;
+  Object.keys(deps).forEach(d);
+  const cols = [];
+  Object.keys(deps).forEach(k => (cols[depth[k]] ??= []).push(k));
+  const NW = 150, NH = 46, GX = 70, GY = 18;
+  const pos = {};
+  const tallest = Math.max(...cols.map(c => c.length));
+  cols.forEach((c, i) => c.forEach((k, j) => {
+    const off = (tallest - c.length) * (NH + GY) / 2;
+    pos[k] = {x: 10 + i * (NW + GX), y: 10 + off + j * (NH + GY)};
+  }));
+  const W = 20 + cols.length * (NW + GX) - GX, H = 20 + tallest * (NH + GY) - GY;
+  let edges = "", nodes = "";
+  for (const [k, ps] of Object.entries(deps)) for (const p of ps) {
+    const a = pos[p], b = pos[k];
+    const x1 = a.x + NW, y1 = a.y + NH / 2, x2 = b.x, y2 = b.y + NH / 2, mx = (x1 + x2) / 2;
+    edges += `<path d="M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2 - 6},${y2}" fill="none" stroke="${color("blocked")}" stroke-width="1.5" marker-end="url(#arr)"/>`;
+  }
+  for (const [k, p] of Object.entries(pos)) {
+    const s = steps[k] || {state: "queued", attempts: 0, kind: "?"};
+    const c = color(s.state);
+    nodes += `<g><title>${esc(k)}: ${s.state}${s.last_error ? " · " + esc(s.last_error) : ""}</title>
+      <rect x="${p.x}" y="${p.y}" width="${NW}" height="${NH}" rx="8" fill="${c}" fill-opacity="0.14" stroke="${c}" stroke-width="1.5"
+        ${s.state === "blocked" ? 'stroke-dasharray="4 3"' : ""}/>
+      <text x="${p.x + 12}" y="${p.y + 19}" font-size="13" font-weight="600" fill="${color("ink") || "currentColor"}">${esc(k)}</text>
+      <text x="${p.x + 12}" y="${p.y + 35}" font-size="11.5" fill="${c}">${s.state}${s.attempts > 1 ? ` · ${s.attempts} tries` : ""}</text></g>`;
+  }
+  document.getElementById("wf-title").textContent = `${w.name} · ${w.state}`;
+  document.getElementById("wf-graph").innerHTML =
+    `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-height:420px" role="img" aria-label="workflow graph">
+      <defs><marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M0,0 L8,4 L0,8 z" fill="${color("blocked")}"/></marker></defs>${edges}${nodes}</svg>`;
+}
+
+document.getElementById("tabs").onclick = e => {
+  if (!e.target.dataset.t) return;
+  tab = e.target.dataset.t;
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b === e.target));
+  drawJobs();
+};
+
+async function refresh() {
+  const live = document.getElementById("live");
+  try {
+    await Promise.all([drawQueues(), drawJobs(), drawWorkflows(), drawGraph()]);
+    live.className = "live"; live.textContent = "live";
+  } catch (e) {
+    live.className = "live off"; live.textContent = "can't reach the api";
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

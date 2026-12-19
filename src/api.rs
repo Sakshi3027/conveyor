@@ -25,6 +25,11 @@ pub fn router(pool: PgPool, metrics: PrometheusHandle) -> Router {
     );
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        // a small dashboard, one static page that polls this same api
+        .route(
+            "/ui",
+            get(|| async { axum::response::Html(include_str!("ui.html")) }),
+        )
         .route("/jobs", post(enqueue).get(list))
         .route("/jobs/batch", post(enqueue_batch))
         .route("/jobs/{id}", get(get_job))
