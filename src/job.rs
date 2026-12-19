@@ -43,6 +43,8 @@ pub struct Job {
     pub started_at: Option<DateTime<Utc>>,
     pub lease_id: Option<Uuid>,
     pub lease_expires_at: Option<DateTime<Utc>>,
+    pub priority: i16,
+    pub unique_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,6 +57,12 @@ pub struct NewJob {
     #[serde(default = "default_attempts")]
     pub max_attempts: i32,
     pub run_at: Option<DateTime<Utc>>,
+    /// higher runs first within a queue
+    #[serde(default)]
+    pub priority: i16,
+    /// while a job with this key is queued or running, enqueueing another one
+    /// returns the existing job instead of making a duplicate
+    pub unique_key: Option<String>,
 }
 
 fn default_queue() -> String {
@@ -77,6 +85,8 @@ impl NewJob {
             payload,
             max_attempts: default_attempts(),
             run_at: None,
+            priority: 0,
+            unique_key: None,
         }
     }
 }

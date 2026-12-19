@@ -1,5 +1,5 @@
 use crate::job::{Job, JobState, NewJob};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -15,27 +15,71 @@ pub enum StoreError {
     Db(#[from] sqlx::Error),
 }
 
-pub async fn enqueue(pool: &PgPool, new: &NewJob) -> Result<Job, StoreError> {
+/// what enqueue did: made a new job, or found a live one with the same unique key
+pub enum Enqueued {
+    Created(Job),
+    Existing(Job),
+}
+
+impl Enqueued {
+    pub fn job(&self) -> &Job {
+        match self {
+            Enqueued::Created(j) | Enqueued::Existing(j) => j,
+        }
+    }
+}
+
+pub async fn enqueue(pool: &PgPool, new: &NewJob) -> Result<Enqueued, StoreError> {
+    let mut conn = pool.acquire().await?;
+    enqueue_on(&mut conn, new).await
+}
+
+/// same as enqueue but on a connection you already hold, so callers can
+/// enqueue inside their own transaction (job exists iff their write commits)
+pub async fn enqueue_on(conn: &mut PgConnection, new: &NewJob) -> Result<Enqueued, StoreError> {
     if new.kind.trim().is_empty() {
         return Err(StoreError::Invalid("kind is required".into()));
     }
     if new.max_attempts < 1 {
         return Err(StoreError::Invalid("max_attempts must be at least 1".into()));
     }
-    let job = sqlx::query_as::<_, Job>(
-        "insert into jobs (id, queue, kind, payload, max_attempts, run_at)
-         values ($1, $2, $3, $4, $5, coalesce($6, now()))
-         returning *",
-    )
-    .bind(Uuid::new_v4())
-    .bind(&new.queue)
-    .bind(&new.kind)
-    .bind(&new.payload)
-    .bind(new.max_attempts)
-    .bind(new.run_at)
-    .fetch_one(pool)
-    .await?;
-    Ok(job)
+    // two tries: the live job we collided with can finish between our insert
+    // and our select, and then there's nothing to return but room to insert
+    for _ in 0..2 {
+        let inserted = sqlx::query_as::<_, Job>(
+            "insert into jobs (id, queue, kind, payload, max_attempts, run_at, priority, unique_key)
+             values ($1, $2, $3, $4, $5, coalesce($6, now()), $7, $8)
+             on conflict (queue, unique_key)
+                 where unique_key is not null and state in ('queued', 'running')
+                 do nothing
+             returning *",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&new.queue)
+        .bind(&new.kind)
+        .bind(&new.payload)
+        .bind(new.max_attempts)
+        .bind(new.run_at)
+        .bind(new.priority)
+        .bind(&new.unique_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(job) = inserted {
+            return Ok(Enqueued::Created(job));
+        }
+        let existing = sqlx::query_as::<_, Job>(
+            "select * from jobs
+             where queue = $1 and unique_key = $2 and state in ('queued', 'running')",
+        )
+        .bind(&new.queue)
+        .bind(&new.unique_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(job) = existing {
+            return Ok(Enqueued::Existing(job));
+        }
+    }
+    Err(StoreError::Invalid("unique key kept flipping, try again".into()))
 }
 
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<Job, StoreError> {
@@ -102,7 +146,7 @@ pub async fn claim(
          where id in (
              select id from jobs
              where state = 'queued' and queue = any($1) and run_at <= now()
-             order by run_at
+             order by priority desc, run_at
              limit $3
              for update skip locked
          )

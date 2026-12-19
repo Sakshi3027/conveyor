@@ -46,8 +46,11 @@ async fn enqueue(
     State(pool): State<PgPool>,
     Json(new): Json<NewJob>,
 ) -> Result<(StatusCode, Json<Job>), StoreError> {
-    let job = store::enqueue(&pool, &new).await?;
-    Ok((StatusCode::CREATED, Json(job)))
+    // 201 for a new job, 200 when the unique key matched one already in flight
+    Ok(match store::enqueue(&pool, &new).await? {
+        store::Enqueued::Created(job) => (StatusCode::CREATED, Json(job)),
+        store::Enqueued::Existing(job) => (StatusCode::OK, Json(job)),
+    })
 }
 
 async fn get_job(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<Job>, StoreError> {
