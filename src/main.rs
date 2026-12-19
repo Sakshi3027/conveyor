@@ -1,4 +1,4 @@
-use conveyor::{api, config::Config, db};
+use conveyor::{api, config::Config, db, demo, worker::{Worker, WorkerConfig}};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -11,8 +11,12 @@ async fn main() -> anyhow::Result<()> {
     let pool = db::connect(&cfg.database_url, cfg.max_connections).await?;
     tracing::info!("migrations applied");
 
-    let app = api::router(pool);
+    if cfg.workers > 0 {
+        let wcfg = WorkerConfig { concurrency: cfg.workers, ..Default::default() };
+        tokio::spawn(Worker::new(pool.clone(), demo::registry(), wcfg).run());
+    }
 
+    let app = api::router(pool);
     let listener = tokio::net::TcpListener::bind(&cfg.addr).await?;
     tracing::info!(addr = %cfg.addr, "listening");
     axum::serve(listener, app).await?;

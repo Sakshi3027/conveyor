@@ -5,6 +5,8 @@ pub struct Config {
     pub database_url: String,
     pub addr: String,
     pub max_connections: u32,
+    /// concurrent jobs this process runs. 0 means api only
+    pub workers: usize,
 }
 
 impl Config {
@@ -17,6 +19,10 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(20),
+            workers: env::var("CONVEYOR_WORKERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8),
         }
     }
 }
