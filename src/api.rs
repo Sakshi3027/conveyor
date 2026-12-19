@@ -12,9 +12,13 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
+use metrics_exporter_prometheus::PrometheusHandle;
+use tower_http::trace::{DefaultMakeSpan, TraceLayer};
+use tracing::Level;
 use uuid::Uuid;
 
-pub fn router(pool: PgPool) -> Router {
+pub fn router(pool: PgPool, metrics: PrometheusHandle) -> Router {
+    let metrics_route = Router::new().route("/metrics", get(move || std::future::ready(metrics.render())));
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/jobs", post(enqueue).get(list))
@@ -27,6 +31,10 @@ pub fn router(pool: PgPool) -> Router {
         .route("/schedules", get(list_schedules))
         .route("/schedules/{name}", put(put_schedule).delete(delete_schedule))
         .with_state(pool)
+        .merge(metrics_route)
+        // info level so request spans survive the default filter; they're the
+        // parents of every job span, so losing them loses the whole trace
+        .layer(TraceLayer::new_for_http().make_span_with(DefaultMakeSpan::new().level(Level::INFO)))
 }
 
 impl IntoResponse for StoreError {

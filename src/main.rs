@@ -1,18 +1,15 @@
 use conveyor::{
     api,
     config::Config,
-    db, demo, schedule,
+    db, demo, schedule, store, telemetry,
     worker::{Worker, WorkerConfig},
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    let telemetry = telemetry::init("conveyor")?;
 
     let cfg = Config::from_env()?;
     let pool = db::connect(&cfg.database_url, cfg.max_connections).await?;
@@ -38,7 +35,9 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(schedule::run(pool.clone(), Duration::from_secs(1)));
     }
 
-    let app = api::router(pool.clone());
+    tokio::spawn(store::sample_depth(pool.clone(), Duration::from_secs(5)));
+
+    let app = api::router(pool.clone(), telemetry.metrics.clone());
     let listener = tokio::net::TcpListener::bind(&cfg.addr).await?;
     tracing::info!(addr = %cfg.addr, "listening");
     let stop = shutdown.clone();
@@ -50,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
         let _ = w.await;
     }
     pool.close().await;
+    telemetry.shutdown();
     tracing::info!("bye");
     Ok(())
 }
