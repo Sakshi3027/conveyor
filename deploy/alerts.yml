@@ -1,0 +1,33 @@
+groups:
+  - name: conveyor
+    rules:
+      - alert: QueueFallingBehind
+        # oldest due job has waited over a minute: not enough workers, or they're stuck
+        expr: max by (queue) (conveyor_queue_lag_seconds) > 60
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: "queue {{ $labels.queue }} is {{ $value | humanizeDuration }} behind"
+
+      - alert: DeadJobsPilingUp
+        expr: max by (queue) (delta(conveyor_queue_depth{state="dead"}[10m])) > 20
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $value }} jobs went dead on {{ $labels.queue }} in 10m"
+
+      - alert: WorkersDying
+        # leases only expire when a worker vanished without handing its jobs back
+        expr: sum(increase(conveyor_jobs_reaped_total[5m])) > 0
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "jobs keep getting reaped, some worker is crashing or freezing"
+
+      - alert: HighFailureRate
+        expr: |
+          sum by (queue, kind) (rate(conveyor_jobs_finished_total{outcome="failed"}[5m]))
+            / sum by (queue, kind) (rate(conveyor_jobs_finished_total[5m])) > 0.25
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.kind }} on {{ $labels.queue }} failing {{ $value | humanizePercentage }} of the time"
