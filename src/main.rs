@@ -1,7 +1,7 @@
 use conveyor::{
     api,
     config::Config,
-    db, demo, schedule, store, telemetry,
+    db, demo, retention, schedule, store, telemetry,
     worker::{Worker, WorkerConfig},
 };
 use std::time::Duration;
@@ -33,6 +33,11 @@ async fn main() -> anyhow::Result<()> {
     }
     if !cfg.queues.is_empty() {
         tokio::spawn(schedule::run(pool.clone(), Duration::from_secs(1)));
+        tokio::spawn(retention::run(
+            pool.clone(),
+            cfg.retention,
+            Duration::from_secs(60),
+        ));
     }
 
     tokio::spawn(store::sample_depth(pool.clone(), Duration::from_secs(5)));

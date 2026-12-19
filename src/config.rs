@@ -11,6 +11,7 @@ pub struct Config {
     pub queues: Vec<(String, usize)>,
     pub lease: Duration,
     pub drain: Duration,
+    pub retention: crate::retention::Retention,
 }
 
 fn num<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -49,6 +50,11 @@ impl Config {
             queues,
             lease: Duration::from_millis(num("CONVEYOR_LEASE_MS", 30_000)),
             drain: Duration::from_millis(num("CONVEYOR_DRAIN_MS", 20_000)),
+            retention: crate::retention::Retention {
+                archive_after: Duration::from_secs(num("CONVEYOR_ARCHIVE_AFTER_SECS", 24 * 3600)),
+                keep_history: Duration::from_secs(num("CONVEYOR_HISTORY_DAYS", 30) * 24 * 3600),
+                ..Default::default()
+            },
         })
     }
 }
