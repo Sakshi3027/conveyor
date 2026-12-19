@@ -314,6 +314,7 @@ async fn execute(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
     let span = tracing::info_span!(
         "job",
         otel.name = %format!("job {}", job.kind),
+        otel.kind = "consumer",
         job.id = %job.id,
         job.kind = %job.kind,
         job.queue = %job.queue,
