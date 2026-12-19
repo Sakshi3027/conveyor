@@ -30,6 +30,7 @@ services:
     environment:
       <<: *env
       CONVEYOR_QUEUES: default:16,emails:4
+      CONVEYOR_LEASE_MS: ${CONVEYOR_LEASE_MS:-30000}
     depends_on:
       postgres: {condition: service_healthy}
       api: {condition: service_started}

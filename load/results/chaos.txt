@@ -1,0 +1,10 @@
+NOTICE:  truncate cascades to table "job_deps"
+enqueueing 10000 jobs
+jobs:              10000
+workers killed:    24 (kill -9)
+postgres restarts: 1
+succeeded:         10000
+dead:              0
+missing:           0
+ran more than once: 352 (picked up again after their worker died)
+stale finishes ignored: 0
