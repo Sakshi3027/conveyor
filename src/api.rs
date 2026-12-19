@@ -1,0 +1,72 @@
+use crate::job::{Job, JobState, NewJob};
+use crate::store::{self, StoreError};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+pub fn router(pool: PgPool) -> Router {
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/jobs", post(enqueue).get(list))
+        .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/cancel", post(cancel))
+        .with_state(pool)
+}
+
+impl IntoResponse for StoreError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            StoreError::NotFound => StatusCode::NOT_FOUND,
+            StoreError::Invalid(_) => StatusCode::BAD_REQUEST,
+            StoreError::WrongState(_) => StatusCode::CONFLICT,
+            StoreError::Db(e) => {
+                tracing::error!(error = %e, "db error");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        let msg = match status {
+            StatusCode::INTERNAL_SERVER_ERROR => "internal error".to_string(),
+            _ => self.to_string(),
+        };
+        (status, Json(json!({ "error": msg }))).into_response()
+    }
+}
+
+async fn enqueue(
+    State(pool): State<PgPool>,
+    Json(new): Json<NewJob>,
+) -> Result<(StatusCode, Json<Job>), StoreError> {
+    let job = store::enqueue(&pool, &new).await?;
+    Ok((StatusCode::CREATED, Json(job)))
+}
+
+async fn get_job(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<Job>, StoreError> {
+    Ok(Json(store::get(&pool, id).await?))
+}
+
+#[derive(Deserialize)]
+struct ListParams {
+    state: Option<JobState>,
+    queue: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list(
+    State(pool): State<PgPool>,
+    Query(p): Query<ListParams>,
+) -> Result<Json<Vec<Job>>, StoreError> {
+    let jobs = store::list(&pool, p.state, p.queue.as_deref(), p.limit.unwrap_or(50)).await?;
+    Ok(Json(jobs))
+}
+
+async fn cancel(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<Job>, StoreError> {
+    Ok(Json(store::cancel(&pool, id).await?))
+}
