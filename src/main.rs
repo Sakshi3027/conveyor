@@ -12,7 +12,11 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("migrations applied");
 
     if cfg.workers > 0 {
-        let wcfg = WorkerConfig { concurrency: cfg.workers, ..Default::default() };
+        let wcfg = WorkerConfig {
+            concurrency: cfg.workers,
+            lease: std::time::Duration::from_millis(cfg.lease_ms),
+            ..Default::default()
+        };
         tokio::spawn(Worker::new(pool.clone(), demo::registry(), wcfg).run());
     }
 

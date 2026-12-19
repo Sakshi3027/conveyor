@@ -7,6 +7,7 @@ pub struct Config {
     pub max_connections: u32,
     /// concurrent jobs this process runs. 0 means api only
     pub workers: usize,
+    pub lease_ms: u64,
 }
 
 impl Config {
@@ -23,6 +24,10 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8),
+            lease_ms: env::var("CONVEYOR_LEASE_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30_000),
         }
     }
 }
