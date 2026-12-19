@@ -82,3 +82,59 @@ pub async fn cancel(pool: &PgPool, id: Uuid) -> Result<Job, StoreError> {
         None => Err(StoreError::WrongState(get(pool, id).await?.state)),
     }
 }
+
+/// grab up to `limit` due jobs. skip locked means two workers polling at the
+/// same moment never block on each other or get the same row, they just
+/// walk past whatever the other one already holds.
+pub async fn claim(
+    pool: &PgPool,
+    queues: &[String],
+    worker: &str,
+    limit: i64,
+) -> Result<Vec<Job>, StoreError> {
+    let jobs = sqlx::query_as::<_, Job>(
+        "update jobs set state = 'running', attempts = attempts + 1,
+                locked_by = $2, started_at = now(), updated_at = now()
+         where id in (
+             select id from jobs
+             where state = 'queued' and queue = any($1) and run_at <= now()
+             order by run_at
+             limit $3
+             for update skip locked
+         )
+         returning *",
+    )
+    .bind(queues)
+    .bind(worker)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(jobs)
+}
+
+pub async fn complete(pool: &PgPool, id: Uuid) -> Result<(), StoreError> {
+    sqlx::query(
+        "update jobs set state = 'succeeded', finished_at = now(), updated_at = now(),
+                locked_by = null, last_error = null
+         where id = $1 and state = 'running'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn fail(pool: &PgPool, id: Uuid, error: &str) -> Result<(), StoreError> {
+    sqlx::query(
+        "update jobs set
+            state = case when attempts >= max_attempts then 'dead'::job_state else 'queued' end,
+            finished_at = case when attempts >= max_attempts then now() end,
+            last_error = $2, locked_by = null, updated_at = now()
+         where id = $1 and state = 'running'",
+    )
+    .bind(id)
+    .bind(error)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
