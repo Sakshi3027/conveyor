@@ -1,6 +1,6 @@
 //! toy handlers so the server does something out of the box. real users
 //! build their own Registry; these are for demos, tests and load runs.
-use crate::worker::{JobCtx, Registry};
+use crate::worker::{JobCtx, JobError, Registry};
 use std::time::Duration;
 
 fn ms(ctx: &JobCtx, key: &str, default: u64) -> u64 {
@@ -23,5 +23,6 @@ pub fn registry() -> Registry {
                 Ok(())
             }
         })
+        .register("bad_payload", |_| async { Err(JobError::permanent("payload makes no sense")) })
         .register("panic", |_| async { panic!("boom") })
 }

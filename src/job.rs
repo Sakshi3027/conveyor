@@ -48,7 +48,7 @@ pub struct NewJob {
     pub kind: String,
     #[serde(default = "default_queue")]
     pub queue: String,
-    #[serde(default)]
+    #[serde(default = "empty_object")]
     pub payload: serde_json::Value,
     #[serde(default = "default_attempts")]
     pub max_attempts: i32,
@@ -57,6 +57,10 @@ pub struct NewJob {
 
 fn default_queue() -> String {
     "default".into()
+}
+
+fn empty_object() -> serde_json::Value {
+    serde_json::json!({})
 }
 
 fn default_attempts() -> i32 {

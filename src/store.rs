@@ -124,17 +124,71 @@ pub async fn complete(pool: &PgPool, id: Uuid) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub async fn fail(pool: &PgPool, id: Uuid, error: &str) -> Result<(), StoreError> {
+/// `retry_in: None` means don't bother retrying, straight to dead.
+/// a job that has used up its attempts goes dead either way.
+pub async fn fail(
+    pool: &PgPool,
+    id: Uuid,
+    error: &str,
+    retry_in: Option<std::time::Duration>,
+) -> Result<(), StoreError> {
+    let retry_ms = retry_in.map(|d| d.as_millis() as i64);
     sqlx::query(
         "update jobs set
-            state = case when attempts >= max_attempts then 'dead'::job_state else 'queued' end,
-            finished_at = case when attempts >= max_attempts then now() end,
+            state = case when $3::bigint is null or attempts >= max_attempts
+                         then 'dead'::job_state else 'queued' end,
+            run_at = case when $3::bigint is null or attempts >= max_attempts
+                          then run_at else now() + $3 * interval '1 millisecond' end,
+            finished_at = case when $3::bigint is null or attempts >= max_attempts then now() end,
             last_error = $2, locked_by = null, updated_at = now()
          where id = $1 and state = 'running'",
     )
     .bind(id)
     .bind(error)
+    .bind(retry_ms)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// put a dead job back in line with a fresh set of attempts
+pub async fn retry(pool: &PgPool, id: Uuid) -> Result<Job, StoreError> {
+    let job = sqlx::query_as::<_, Job>(
+        "update jobs set state = 'queued', attempts = 0, run_at = now(),
+                finished_at = null, updated_at = now()
+         where id = $1 and state = 'dead'
+         returning *",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    match job {
+        Some(j) => Ok(j),
+        None => Err(StoreError::WrongState(get(pool, id).await?.state)),
+    }
+}
+
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+pub struct QueueStats {
+    pub queue: String,
+    pub queued: i64,
+    pub running: i64,
+    pub succeeded: i64,
+    pub dead: i64,
+    pub cancelled: i64,
+}
+
+pub async fn stats(pool: &PgPool) -> Result<Vec<QueueStats>, StoreError> {
+    let rows = sqlx::query_as::<_, QueueStats>(
+        "select queue,
+                count(*) filter (where state = 'queued')    as queued,
+                count(*) filter (where state = 'running')   as running,
+                count(*) filter (where state = 'succeeded') as succeeded,
+                count(*) filter (where state = 'dead')      as dead,
+                count(*) filter (where state = 'cancelled') as cancelled
+         from jobs group by queue order by queue",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
