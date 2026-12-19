@@ -110,14 +110,15 @@ pub async fn create(pool: &PgPool, new: &NewWorkflow) -> Result<WorkflowView, St
         .fetch_one(&mut *tx)
         .await?;
 
+    let trace = crate::telemetry::current_traceparent();
     let mut ids: HashMap<&str, Uuid> = HashMap::new();
     for i in order {
         let s = &new.steps[i];
         let id = Uuid::new_v4();
         let state = if s.depends_on.is_empty() { JobState::Queued } else { JobState::Blocked };
         sqlx::query(
-            "insert into jobs (id, queue, kind, payload, max_attempts, state, workflow_id, step)
-             values ($1, $2, $3, coalesce($4, '{}'), $5, $6, $7, $8)",
+            "insert into jobs (id, queue, kind, payload, max_attempts, state, workflow_id, step, trace_context)
+             values ($1, $2, $3, coalesce($4, '{}'), $5, $6, $7, $8, $9)",
         )
         .bind(id)
         .bind(&s.queue)
@@ -127,6 +128,7 @@ pub async fn create(pool: &PgPool, new: &NewWorkflow) -> Result<WorkflowView, St
         .bind(state)
         .bind(wf.id)
         .bind(&s.key)
+        .bind(&trace)
         .execute(&mut *tx)
         .await?;
         for d in &s.depends_on {

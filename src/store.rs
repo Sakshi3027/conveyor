@@ -47,8 +47,8 @@ pub async fn enqueue_on(conn: &mut PgConnection, new: &NewJob) -> Result<Enqueue
     // and our select, and then there's nothing to return but room to insert
     for _ in 0..2 {
         let inserted = sqlx::query_as::<_, Job>(
-            "insert into jobs (id, queue, kind, payload, max_attempts, run_at, priority, unique_key)
-             values ($1, $2, $3, $4, $5, coalesce($6, now()), $7, $8)
+            "insert into jobs (id, queue, kind, payload, max_attempts, run_at, priority, unique_key, trace_context)
+             values ($1, $2, $3, $4, $5, coalesce($6, now()), $7, $8, $9)
              on conflict (queue, unique_key)
                  where unique_key is not null and state in ('queued', 'running')
                  do nothing
@@ -62,9 +62,12 @@ pub async fn enqueue_on(conn: &mut PgConnection, new: &NewJob) -> Result<Enqueue
         .bind(new.run_at)
         .bind(new.priority)
         .bind(&new.unique_key)
+        .bind(crate::telemetry::current_traceparent())
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(job) = inserted {
+            metrics::counter!("conveyor_jobs_enqueued_total", "queue" => job.queue.clone(), "kind" => job.kind.clone())
+                .increment(1);
             return Ok(Enqueued::Created(job));
         }
         let existing = sqlx::query_as::<_, Job>(
@@ -297,4 +300,36 @@ pub async fn release_worker(pool: &PgPool, worker: &str) -> Result<u64, StoreErr
     .execute(pool)
     .await?;
     Ok(r.rows_affected())
+}
+
+/// publish queue depth as gauges. counters only tell you about traffic, this
+/// tells you about backlog, which is what you actually alert on.
+pub async fn sample_depth(pool: PgPool, every: Duration) {
+    let mut t = tokio::time::interval(every);
+    loop {
+        t.tick().await;
+        let Ok(rows) = stats(&pool).await else { continue };
+        let names: Vec<String> = rows.iter().map(|q| q.queue.clone()).collect();
+        for q in rows {
+            for (state, n) in [("queued", q.queued), ("running", q.running), ("blocked", q.blocked), ("dead", q.dead)] {
+                metrics::gauge!("conveyor_queue_depth", "queue" => q.queue.clone(), "state" => state).set(n as f64);
+            }
+        }
+        // oldest due job per queue: "how far behind are we", in seconds
+        let lag: Result<Vec<(String, f64)>, _> = sqlx::query_as(
+            "select queue, extract(epoch from now() - min(run_at))::float8
+             from jobs where state = 'queued' and run_at <= now() group by queue",
+        )
+        .fetch_all(&pool)
+        .await;
+        if let Ok(lag) = lag {
+            // queues that caught up don't show in the query, so zero everything first
+            for q in &names {
+                metrics::gauge!("conveyor_queue_lag_seconds", "queue" => q.clone()).set(0.0);
+            }
+            for (queue, secs) in lag {
+                metrics::gauge!("conveyor_queue_lag_seconds", "queue" => queue).set(secs);
+            }
+        }
+    }
 }

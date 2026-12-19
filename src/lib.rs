@@ -8,3 +8,4 @@ pub mod demo;
 pub mod backoff;
 pub mod schedule;
 pub mod workflow;
+pub mod telemetry;

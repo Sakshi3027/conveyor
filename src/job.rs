@@ -50,6 +50,8 @@ pub struct Job {
     pub unique_key: Option<String>,
     pub workflow_id: Option<Uuid>,
     pub step: Option<String>,
+    #[serde(skip)]
+    pub trace_context: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
