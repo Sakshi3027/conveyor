@@ -136,12 +136,18 @@ pub async fn enqueue_batch(pool: &PgPool, jobs: &[NewJob]) -> Result<u64, StoreE
     Ok(r.rows_affected())
 }
 
+/// live table first, then history for jobs that have been archived
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<Job, StoreError> {
-    sqlx::query_as::<_, Job>("select * from jobs where id = $1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or(StoreError::NotFound)
+    sqlx::query_as::<_, Job>(
+        "select * from jobs where id = $1
+         union all
+         select * from jobs_history where id = $1
+         limit 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(StoreError::NotFound)
 }
 
 pub async fn list(

@@ -173,7 +173,10 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<WorkflowView, StoreError> {
         .await?
         .ok_or(StoreError::NotFound)?;
     let steps = sqlx::query_as::<_, Job>(
-        "select * from jobs where workflow_id = $1 order by created_at, step",
+        "select * from (select * from jobs where workflow_id = $1
+                        union all
+                        select * from jobs_history where workflow_id = $1) s
+         order by created_at, step",
     )
     .bind(id)
     .fetch_all(pool)

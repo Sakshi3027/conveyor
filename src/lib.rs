@@ -5,6 +5,7 @@ pub mod db;
 pub mod demo;
 pub mod job;
 pub mod limits;
+pub mod retention;
 pub mod schedule;
 pub mod store;
 pub mod telemetry;
