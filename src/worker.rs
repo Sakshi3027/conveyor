@@ -317,7 +317,16 @@ async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
     }
 
     let lost = CancellationToken::new();
-    let beat = tokio::spawn(heartbeat(pool.clone(), id, lease, cfg.lease, lost.clone()));
+    // both helper tasks die with us. if this future is dropped (drain timed
+    // out, the worker got aborted) a detached heartbeat would keep the lease
+    // alive forever and a detached handler would keep running unowned
+    let _beat = AbortOnDrop(tokio::spawn(heartbeat(
+        pool.clone(),
+        id,
+        lease,
+        cfg.lease,
+        lost.clone(),
+    )));
     let started = std::time::Instant::now();
 
     let result = match registry.get(&kind) {
@@ -340,7 +349,7 @@ async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
             }
         }
     };
-    beat.abort();
+    drop(_beat);
     metrics::histogram!("conveyor_job_duration_seconds", "queue" => queue.clone(), "kind" => kind.clone())
         .record(started.elapsed().as_secs_f64());
 
@@ -369,4 +378,12 @@ async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
     tracing::Span::current().record("job.outcome", outcome);
     metrics::counter!("conveyor_jobs_finished_total", "queue" => queue, "kind" => kind, "outcome" => outcome)
         .increment(1);
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
