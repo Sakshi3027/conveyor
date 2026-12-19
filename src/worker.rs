@@ -9,6 +9,7 @@ use std::time::Duration;
 use sqlx::postgres::PgListener;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
+use tracing::Instrument;
 use tokio_util::sync::CancellationToken;
 
 /// what a handler gets: the job row as it was claimed, plus a token that fires
@@ -219,7 +220,10 @@ async fn reaper(pool: PgPool, every: Duration) {
         tick.tick().await;
         match store::reap_expired(&pool).await {
             Ok(0) => {}
-            Ok(n) => tracing::warn!(jobs = n, "requeued jobs with expired leases"),
+            Ok(n) => {
+                metrics::counter!("conveyor_jobs_reaped_total").increment(n);
+                tracing::warn!(jobs = n, "requeued jobs with expired leases")
+            }
             Err(e) => tracing::warn!(error = %e, "reaper failed"),
         }
     }
@@ -247,42 +251,80 @@ async fn heartbeat(pool: PgPool, id: uuid::Uuid, lease: uuid::Uuid, ttl: Duratio
 }
 
 async fn execute(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Job) {
+    let span = tracing::info_span!(
+        "job",
+        otel.name = %format!("job {}", job.kind),
+        job.id = %job.id,
+        job.kind = %job.kind,
+        job.queue = %job.queue,
+        job.attempt = job.attempts,
+        job.outcome = tracing::field::Empty,
+    );
+    crate::telemetry::link_to_enqueuer(&span, job.trace_context.as_deref());
+    run_one(pool, registry, cfg, job).instrument(span).await
+}
+
+async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Job) {
     let id = job.id;
     let kind = job.kind.clone();
+    let queue = job.queue.clone();
     let attempts = job.attempts;
     let Some(lease) = job.lease_id else {
         tracing::error!(%id, "claimed job has no lease id");
         return;
     };
+    // how long it sat due but unclaimed. this is the number that tells you
+    // you need more workers
+    if let Some(started) = job.started_at {
+        let waited = (started - job.run_at).num_milliseconds().max(0) as f64 / 1000.0;
+        metrics::histogram!("conveyor_job_wait_seconds", "queue" => queue.clone()).record(waited);
+    }
+
     let lost = CancellationToken::new();
     let beat = tokio::spawn(heartbeat(pool.clone(), id, lease, cfg.lease, lost.clone()));
+    let started = std::time::Instant::now();
 
     let result = match registry.get(&kind) {
         // retrying won't make a handler appear
         None => Err(JobError::permanent(format!("no handler registered for kind '{kind}'"))),
         // run the handler in its own task so a panic shows up as a JoinError
         // instead of taking the worker down with it
-        Some(h) => match tokio::spawn(h(JobCtx { job, lease_lost: lost.clone() })).await {
-            Ok(r) => r,
-            Err(e) if e.is_panic() => Err("handler panicked".into()),
-            Err(e) => Err(format!("handler task failed: {e}").into()),
-        },
+        Some(h) => {
+            let fut = h(JobCtx { job, lease_lost: lost.clone() }).in_current_span();
+            match tokio::spawn(fut).await {
+                Ok(r) => r,
+                Err(e) if e.is_panic() => Err("handler panicked".into()),
+                Err(e) => Err(format!("handler task failed: {e}").into()),
+            }
+        }
     };
     beat.abort();
+    metrics::histogram!("conveyor_job_duration_seconds", "queue" => queue.clone(), "kind" => kind.clone())
+        .record(started.elapsed().as_secs_f64());
 
-    let outcome = match &result {
+    let recorded = match &result {
         Ok(()) => store::complete(pool, id, lease).await,
         Err(err) => {
             let delay = err.retry.then(|| cfg.backoff.delay(attempts));
             store::fail(pool, id, lease, &err.message, delay).await
         }
     };
-    match (result, outcome) {
-        (_, Err(e)) => tracing::error!(%id, error = %e, "could not record job outcome"),
-        (_, Ok(false)) => tracing::warn!(%id, %kind, "finished after losing the lease, result dropped"),
-        (Ok(()), _) => tracing::debug!(%id, %kind, "job succeeded"),
-        (Err(err), _) => {
-            tracing::info!(%id, %kind, attempts, error = %err.message, retry = err.retry, "job failed")
+    let outcome = match (&result, &recorded) {
+        (_, Err(e)) => {
+            tracing::error!(%id, error = %e, "could not record job outcome");
+            "error"
         }
-    }
+        (_, Ok(false)) => {
+            tracing::warn!(%id, %kind, "finished after losing the lease, result dropped");
+            "lost_lease"
+        }
+        (Ok(()), _) => "succeeded",
+        (Err(err), _) => {
+            tracing::info!(%id, %kind, attempts, error = %err.message, retry = err.retry, "job failed");
+            "failed"
+        }
+    };
+    tracing::Span::current().record("job.outcome", outcome);
+    metrics::counter!("conveyor_jobs_finished_total", "queue" => queue, "kind" => kind, "outcome" => outcome)
+        .increment(1);
 }
