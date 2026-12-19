@@ -262,6 +262,7 @@ pub struct QueueStats {
     pub succeeded: i64,
     pub dead: i64,
     pub cancelled: i64,
+    pub blocked: i64,
 }
 
 pub async fn stats(pool: &PgPool) -> Result<Vec<QueueStats>, StoreError> {
@@ -271,7 +272,8 @@ pub async fn stats(pool: &PgPool) -> Result<Vec<QueueStats>, StoreError> {
                 count(*) filter (where state = 'running')   as running,
                 count(*) filter (where state = 'succeeded') as succeeded,
                 count(*) filter (where state = 'dead')      as dead,
-                count(*) filter (where state = 'cancelled') as cancelled
+                count(*) filter (where state = 'cancelled') as cancelled,
+                count(*) filter (where state = 'blocked')   as blocked
          from jobs group by queue order by queue",
     )
     .fetch_all(pool)

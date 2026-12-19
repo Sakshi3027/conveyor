@@ -7,3 +7,4 @@ pub mod worker;
 pub mod demo;
 pub mod backoff;
 pub mod schedule;
+pub mod workflow;

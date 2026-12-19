@@ -11,6 +11,8 @@ pub enum JobState {
     Succeeded,
     Dead,
     Cancelled,
+    /// part of a workflow, waiting on the steps it depends on
+    Blocked,
 }
 
 impl JobState {
@@ -21,6 +23,7 @@ impl JobState {
             JobState::Succeeded => "succeeded",
             JobState::Dead => "dead",
             JobState::Cancelled => "cancelled",
+            JobState::Blocked => "blocked",
         }
     }
 }
@@ -45,6 +48,8 @@ pub struct Job {
     pub lease_expires_at: Option<DateTime<Utc>>,
     pub priority: i16,
     pub unique_key: Option<String>,
+    pub workflow_id: Option<Uuid>,
+    pub step: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
