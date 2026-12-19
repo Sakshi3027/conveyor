@@ -36,7 +36,10 @@ services:
       api: {condition: service_started}
 
   jaeger:
-    image: jaegertracing/jaeger:2.1.0
+    image: jaegertracing/jaeger:2.4.0
+    command: ["--config", "/etc/jaeger/config.yml"]
+    volumes:
+      - ./deploy/jaeger.yml:/etc/jaeger/config.yml:ro
     ports: ["16686:16686"]
 
   prometheus:

@@ -1,0 +1,31 @@
+# all in one jaeger with one change: no clock skew "fixing". job spans start
+# long after the request that enqueued them has finished, and jaeger's default
+# adjuster drags short ones back inside the request span, which makes retries
+# look like they ran before their dependencies did.
+service:
+  extensions: [jaeger_storage, jaeger_query]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [jaeger_storage_exporter]
+extensions:
+  jaeger_query:
+    storage:
+      traces: memstore
+    max_clock_skew_adjust: 1ns  # 0 means "use the default", so the smallest non zero
+  jaeger_storage:
+    backends:
+      memstore:
+        memory:
+          max_traces: 100000
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+processors:
+  batch: {}
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: memstore
