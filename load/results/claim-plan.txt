@@ -1,0 +1,24 @@
+backlog: 27854 queued jobs
+
+queue = any('{default}')  (before)
+Limit  (cost=1590.00..1590.05 rows=4 width=32) (actual time=10.414..10.419 rows=4 loops=1)
+  ->  LockRows  (cost=1590.00..1692.47 rows=8198 width=32) (actual time=10.412..10.416 rows=4 loops=1)
+        ->  Sort  (cost=1590.00..1610.49 rows=8198 width=32) (actual time=10.358..10.360 rows=4 loops=1)
+              Sort Key: priority DESC, run_at
+              Sort Method: quicksort  Memory: 2509kB
+              ->  Bitmap Heap Scan on jobs  (cost=192.32..1467.03 rows=8198 width=32) (actual time=0.637..6.131 rows=27854 loops=1)
+                    Recheck Cond: ((queue = ANY ('{default}'::text[])) AND (run_at <= now()) AND (state = 'queued'::job_state))
+                    Heap Blocks: exact=1120
+                    ->  Bitmap Index Scan on jobs_ready  (cost=0.00..190.27 rows=8198 width=0) (actual time=0.534..0.534 rows=27854 loops=1)
+                          Index Cond: ((queue = ANY ('{default}'::text[])) AND (run_at <= now()))
+Planning Time: 0.532 ms
+Execution Time: 10.586 ms
+
+queue = 'default'  (after)
+Limit  (cost=0.29..1.51 rows=4 width=32) (actual time=0.086..0.090 rows=4 loops=1)
+  ->  LockRows  (cost=0.29..2503.53 rows=8198 width=32) (actual time=0.085..0.088 rows=4 loops=1)
+        ->  Index Scan using jobs_ready on jobs  (cost=0.29..2421.55 rows=8198 width=32) (actual time=0.058..0.059 rows=4 loops=1)
+              Index Cond: ((queue = 'default'::text) AND (run_at <= now()))
+              Filter: (state = 'queued'::job_state)
+Planning Time: 0.592 ms
+Execution Time: 0.123 ms

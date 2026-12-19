@@ -14,13 +14,19 @@ fn spec(v: serde_json::Value) -> NewWorkflow {
 
 async fn states(pool: &PgPool, id: uuid::Uuid) -> (String, HashMap<String, JobState>) {
     let wf = workflow::get(pool, id).await.unwrap();
-    let steps = wf.steps.into_iter().map(|j| (j.step.unwrap(), j.state)).collect();
+    let steps = wf
+        .steps
+        .into_iter()
+        .map(|j| (j.step.unwrap(), j.state))
+        .collect();
     (wf.workflow.state, steps)
 }
 
 /// claim and finish every job of `kind` that is currently runnable
 async fn finish(pool: &PgPool, step: &str, ok: bool) {
-    let jobs = store::claim(pool, &["default".into()], "t", 100, LEASE).await.unwrap();
+    let jobs = store::claim(pool, "default", "t", 100, LEASE)
+        .await
+        .unwrap();
     for j in jobs {
         let lease = j.lease_id.unwrap();
         if j.step.as_deref() == Some(step) {
@@ -51,17 +57,28 @@ fn diamond() -> NewWorkflow {
 
 #[sqlx::test]
 async fn diamond_runs_in_order(pool: PgPool) {
-    let id = workflow::create(&pool, &diamond()).await.unwrap().workflow.id;
+    let id = workflow::create(&pool, &diamond())
+        .await
+        .unwrap()
+        .workflow
+        .id;
     let (_, s) = states(&pool, id).await;
     assert_eq!(s["a"], JobState::Queued);
     assert_eq!(s["d"], JobState::Blocked);
 
     finish(&pool, "a", true).await;
     let (_, s) = states(&pool, id).await;
-    assert_eq!((s["b"], s["c"], s["d"]), (JobState::Queued, JobState::Queued, JobState::Blocked));
+    assert_eq!(
+        (s["b"], s["c"], s["d"]),
+        (JobState::Queued, JobState::Queued, JobState::Blocked)
+    );
 
     finish(&pool, "b", true).await;
-    assert_eq!(states(&pool, id).await.1["d"], JobState::Blocked, "d still waits on c");
+    assert_eq!(
+        states(&pool, id).await.1["d"],
+        JobState::Blocked,
+        "d still waits on c"
+    );
 
     finish(&pool, "c", true).await;
     assert_eq!(states(&pool, id).await.1["d"], JobState::Queued);
@@ -76,15 +93,23 @@ async fn diamond_runs_in_order(pool: PgPool) {
 #[sqlx::test]
 async fn parents_finishing_together_still_unblock_child(pool: PgPool) {
     for _ in 0..25 {
-        let id = workflow::create(&pool, &diamond()).await.unwrap().workflow.id;
+        let id = workflow::create(&pool, &diamond())
+            .await
+            .unwrap()
+            .workflow
+            .id;
         finish(&pool, "a", true).await;
 
-        let jobs = store::claim(&pool, &["default".into()], "t", 10, LEASE).await.unwrap();
+        let jobs = store::claim(&pool, "default", "t", 10, LEASE)
+            .await
+            .unwrap();
         let mut both = Vec::new();
         for j in jobs.into_iter().filter(|j| j.workflow_id == Some(id)) {
             let pool = pool.clone();
             both.push(tokio::spawn(async move {
-                store::complete(&pool, j.id, j.lease_id.unwrap()).await.unwrap()
+                store::complete(&pool, j.id, j.lease_id.unwrap())
+                    .await
+                    .unwrap()
             }));
         }
         assert_eq!(both.len(), 2);
@@ -111,7 +136,10 @@ async fn failure_cancels_everything_downstream_and_retry_restores_it(pool: PgPoo
 
     let (state, s) = states(&pool, id).await;
     assert_eq!(s["transform"], JobState::Dead);
-    assert_eq!((s["load"], s["notify"]), (JobState::Cancelled, JobState::Cancelled));
+    assert_eq!(
+        (s["load"], s["notify"]),
+        (JobState::Cancelled, JobState::Cancelled)
+    );
     // a sibling branch that didn't depend on the failure carries on
     assert_eq!(s["audit"], JobState::Queued);
     assert_eq!(state, "running");
@@ -120,11 +148,20 @@ async fn failure_cancels_everything_downstream_and_retry_restores_it(pool: PgPoo
     assert_eq!(states(&pool, id).await.0, "failed");
 
     // fix whatever broke and retry the dead step: the cancelled tail comes back
-    let dead = workflow::get(&pool, id).await.unwrap().steps.into_iter().find(|j| j.step.as_deref() == Some("transform")).unwrap();
+    let dead = workflow::get(&pool, id)
+        .await
+        .unwrap()
+        .steps
+        .into_iter()
+        .find(|j| j.step.as_deref() == Some("transform"))
+        .unwrap();
     store::retry(&pool, dead.id).await.unwrap();
     let (state, s) = states(&pool, id).await;
     assert_eq!(state, "running");
-    assert_eq!((s["load"], s["notify"]), (JobState::Blocked, JobState::Blocked));
+    assert_eq!(
+        (s["load"], s["notify"]),
+        (JobState::Blocked, JobState::Blocked)
+    );
 
     for step in ["transform", "load", "notify"] {
         finish(&pool, step, true).await;
@@ -139,6 +176,9 @@ async fn rejects_bad_graphs_without_writing_anything(pool: PgPool) {
         {"key": "b", "kind": "noop", "depends_on": ["a"]},
     ]}));
     assert!(workflow::create(&pool, &cyclic).await.is_err());
-    let n: i64 = sqlx::query_scalar("select count(*) from workflows").fetch_one(&pool).await.unwrap();
+    let n: i64 = sqlx::query_scalar("select count(*) from workflows")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(n, 0);
 }

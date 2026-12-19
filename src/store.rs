@@ -185,9 +185,15 @@ pub async fn cancel(pool: &PgPool, id: Uuid) -> Result<Job, StoreError> {
 /// grab up to `limit` due jobs. skip locked means two workers polling at the
 /// same moment never block on each other or get the same row, they just
 /// walk past whatever the other one already holds.
+///
+/// one queue per call on purpose: with `queue = any(...)` postgres can't read
+/// the index in priority order, so it fetches every queued row and sorts them
+/// just to return a handful. that made each claim cost as much as the whole
+/// backlog. with a plain `queue = $1` the index hands rows over already sorted
+/// and the scan stops after `limit`.
 pub async fn claim(
     pool: &PgPool,
-    queues: &[String],
+    queue: &str,
     worker: &str,
     limit: i64,
     lease: Duration,
@@ -199,14 +205,14 @@ pub async fn claim(
                 lease_expires_at = now() + $4 * interval '1 millisecond'
          where id in (
              select id from jobs
-             where state = 'queued' and queue = any($1) and run_at <= now()
+             where state = 'queued' and queue = $1 and run_at <= now()
              order by priority desc, run_at
              limit $3
              for update skip locked
          )
          returning *",
     )
-    .bind(queues)
+    .bind(queue)
     .bind(worker)
     .bind(limit)
     .bind(lease.as_millis() as i64)

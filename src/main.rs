@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
     for (queue, concurrency) in &cfg.queues {
         let wcfg = WorkerConfig {
             id: format!("{}-{}-{}", hostname(), queue, std::process::id()),
-            queues: vec![queue.clone()],
+            queue: queue.clone(),
             concurrency: *concurrency,
             lease: cfg.lease,
             ..Default::default()
