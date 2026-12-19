@@ -41,6 +41,8 @@ pub struct Job {
     pub last_error: Option<String>,
     pub locked_by: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
+    pub lease_id: Option<Uuid>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

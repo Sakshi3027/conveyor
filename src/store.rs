@@ -1,5 +1,6 @@
 use crate::job::{Job, JobState, NewJob};
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -91,10 +92,13 @@ pub async fn claim(
     queues: &[String],
     worker: &str,
     limit: i64,
+    lease: Duration,
 ) -> Result<Vec<Job>, StoreError> {
     let jobs = sqlx::query_as::<_, Job>(
         "update jobs set state = 'running', attempts = attempts + 1,
-                locked_by = $2, started_at = now(), updated_at = now()
+                locked_by = $2, started_at = now(), updated_at = now(),
+                lease_id = gen_random_uuid(),
+                lease_expires_at = now() + $4 * interval '1 millisecond'
          where id in (
              select id from jobs
              where state = 'queued' and queue = any($1) and run_at <= now()
@@ -107,21 +111,25 @@ pub async fn claim(
     .bind(queues)
     .bind(worker)
     .bind(limit)
+    .bind(lease.as_millis() as i64)
     .fetch_all(pool)
     .await?;
     Ok(jobs)
 }
 
-pub async fn complete(pool: &PgPool, id: Uuid) -> Result<(), StoreError> {
-    sqlx::query(
+/// false means we no longer held the lease: someone else owns the job now,
+/// so whatever we did doesn't get recorded
+pub async fn complete(pool: &PgPool, id: Uuid, lease: Uuid) -> Result<bool, StoreError> {
+    let r = sqlx::query(
         "update jobs set state = 'succeeded', finished_at = now(), updated_at = now(),
-                locked_by = null, last_error = null
-         where id = $1 and state = 'running'",
+                locked_by = null, lease_id = null, lease_expires_at = null, last_error = null
+         where id = $1 and lease_id = $2 and state = 'running'",
     )
     .bind(id)
+    .bind(lease)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(r.rows_affected() == 1)
 }
 
 /// `retry_in: None` means don't bother retrying, straight to dead.
@@ -129,26 +137,60 @@ pub async fn complete(pool: &PgPool, id: Uuid) -> Result<(), StoreError> {
 pub async fn fail(
     pool: &PgPool,
     id: Uuid,
+    lease: Uuid,
     error: &str,
-    retry_in: Option<std::time::Duration>,
-) -> Result<(), StoreError> {
+    retry_in: Option<Duration>,
+) -> Result<bool, StoreError> {
     let retry_ms = retry_in.map(|d| d.as_millis() as i64);
-    sqlx::query(
+    let r = sqlx::query(
         "update jobs set
             state = case when $3::bigint is null or attempts >= max_attempts
                          then 'dead'::job_state else 'queued' end,
             run_at = case when $3::bigint is null or attempts >= max_attempts
                           then run_at else now() + $3 * interval '1 millisecond' end,
             finished_at = case when $3::bigint is null or attempts >= max_attempts then now() end,
-            last_error = $2, locked_by = null, updated_at = now()
-         where id = $1 and state = 'running'",
+            last_error = $2, locked_by = null, lease_id = null, lease_expires_at = null,
+            updated_at = now()
+         where id = $1 and lease_id = $4 and state = 'running'",
     )
     .bind(id)
     .bind(error)
     .bind(retry_ms)
+    .bind(lease)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(r.rows_affected() == 1)
+}
+
+/// push the lease out while the handler is still working. false = lease is gone.
+pub async fn heartbeat(pool: &PgPool, id: Uuid, lease: Uuid, extend: Duration) -> Result<bool, StoreError> {
+    let r = sqlx::query(
+        "update jobs set lease_expires_at = now() + $3 * interval '1 millisecond'
+         where id = $1 and lease_id = $2 and state = 'running'",
+    )
+    .bind(id)
+    .bind(lease)
+    .bind(extend.as_millis() as i64)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// jobs whose worker stopped heartbeating (crashed, got partitioned, froze).
+/// they go back in line, or to dead if that was their last attempt.
+pub async fn reap_expired(pool: &PgPool) -> Result<u64, StoreError> {
+    let r = sqlx::query(
+        "update jobs set
+            state = case when attempts >= max_attempts then 'dead'::job_state else 'queued' end,
+            finished_at = case when attempts >= max_attempts then now() end,
+            run_at = now(),
+            last_error = 'lease expired, ' || coalesce(locked_by, 'worker') || ' went away',
+            locked_by = null, lease_id = null, lease_expires_at = null, updated_at = now()
+         where state = 'running' and lease_expires_at < now()",
+    )
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
 }
 
 /// put a dead job back in line with a fresh set of attempts
