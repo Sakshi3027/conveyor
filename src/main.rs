@@ -1,4 +1,4 @@
-use conveyor::{api, config::Config, db, demo, worker::{Worker, WorkerConfig}};
+use conveyor::{api, config::Config, db, demo, schedule, worker::{Worker, WorkerConfig}};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -17,6 +17,7 @@ async fn main() -> anyhow::Result<()> {
             lease: std::time::Duration::from_millis(cfg.lease_ms),
             ..Default::default()
         };
+        tokio::spawn(schedule::run(pool.clone(), std::time::Duration::from_secs(1)));
         tokio::spawn(Worker::new(pool.clone(), demo::registry(), wcfg).run());
     }
 

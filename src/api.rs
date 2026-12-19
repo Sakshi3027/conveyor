@@ -1,10 +1,11 @@
 use crate::job::{Job, JobState, NewJob};
+use crate::schedule::{self, Schedule, ScheduleSpec};
 use crate::store::{self, StoreError};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -20,6 +21,8 @@ pub fn router(pool: PgPool) -> Router {
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/retry", post(retry))
         .route("/queues", get(queues))
+        .route("/schedules", get(list_schedules))
+        .route("/schedules/{name}", put(put_schedule).delete(delete_schedule))
         .with_state(pool)
 }
 
@@ -82,4 +85,21 @@ async fn retry(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<
 
 async fn queues(State(pool): State<PgPool>) -> Result<Json<Vec<store::QueueStats>>, StoreError> {
     Ok(Json(store::stats(&pool).await?))
+}
+
+async fn list_schedules(State(pool): State<PgPool>) -> Result<Json<Vec<Schedule>>, StoreError> {
+    Ok(Json(schedule::list(&pool).await?))
+}
+
+async fn put_schedule(
+    State(pool): State<PgPool>,
+    Path(name): Path<String>,
+    Json(spec): Json<ScheduleSpec>,
+) -> Result<Json<Schedule>, StoreError> {
+    Ok(Json(schedule::upsert(&pool, &name, &spec).await?))
+}
+
+async fn delete_schedule(State(pool): State<PgPool>, Path(name): Path<String>) -> Result<StatusCode, StoreError> {
+    schedule::delete(&pool, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
