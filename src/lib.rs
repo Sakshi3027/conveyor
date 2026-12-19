@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod demo;
 pub mod job;
+pub mod limits;
 pub mod schedule;
 pub mod store;
 pub mod telemetry;
