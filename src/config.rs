@@ -14,7 +14,10 @@ pub struct Config {
 }
 
 fn num<T: std::str::FromStr>(key: &str, default: T) -> T {
-    env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// "default:8,emails:2" -> [("default", 8), ("emails", 2)]. a bare name gets 8.
@@ -58,7 +61,11 @@ mod tests {
     fn queue_specs() {
         assert_eq!(
             parse_queues("default:4, emails:1,reports").unwrap(),
-            vec![("default".into(), 4), ("emails".into(), 1), ("reports".into(), 8)]
+            vec![
+                ("default".into(), 4),
+                ("emails".into(), 1),
+                ("reports".into(), 8)
+            ]
         );
         assert!(parse_queues("").unwrap().is_empty());
         assert!(parse_queues("x:0").is_err());

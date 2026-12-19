@@ -2,15 +2,15 @@ use crate::backoff::Backoff;
 use crate::job::Job;
 use crate::store;
 use futures::future::BoxFuture;
+use sqlx::postgres::PgListener;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use sqlx::postgres::PgListener;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
-use tracing::Instrument;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 /// what a handler gets: the job row as it was claimed, plus a token that fires
 /// if we lose the lease. a long handler should check it and stop early,
@@ -31,13 +31,19 @@ pub struct JobError {
 
 impl JobError {
     pub fn permanent(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry: false }
+        Self {
+            message: message.into(),
+            retry: false,
+        }
     }
 }
 
 impl From<String> for JobError {
     fn from(message: String) -> Self {
-        Self { message, retry: true }
+        Self {
+            message,
+            retry: true,
+        }
     }
 }
 
@@ -109,7 +115,11 @@ pub struct Worker {
 
 impl Worker {
     pub fn new(pool: PgPool, registry: Registry, cfg: WorkerConfig) -> Self {
-        Self { pool, registry: Arc::new(registry), cfg: Arc::new(cfg) }
+        Self {
+            pool,
+            registry: Arc::new(registry),
+            cfg: Arc::new(cfg),
+        }
     }
 
     /// runs until `shutdown` fires, then stops claiming and gives in-flight
@@ -123,7 +133,11 @@ impl Worker {
         tracing::info!(worker = %self.cfg.id, queues = ?self.cfg.queues, "worker started");
 
         tokio::spawn(reaper(self.pool.clone(), self.cfg.reap_interval));
-        tokio::spawn(listen(self.pool.clone(), self.cfg.queues.clone(), wake.clone()));
+        tokio::spawn(listen(
+            self.pool.clone(),
+            self.cfg.queues.clone(),
+            wake.clone(),
+        ));
 
         while !shutdown.is_cancelled() {
             // reap finished tasks so the set doesn't grow forever
@@ -132,15 +146,29 @@ impl Worker {
             let free = slots.available_permits();
             let mut claimed = 0;
             if free > 0 {
-                let res =
-                    store::claim(&self.pool, &self.cfg.queues, &self.cfg.id, free as i64, self.cfg.lease).await;
+                let res = store::claim(
+                    &self.pool,
+                    &self.cfg.queues,
+                    &self.cfg.id,
+                    free as i64,
+                    self.cfg.lease,
+                )
+                .await;
                 match res {
                     Ok(jobs) => {
                         claimed = jobs.len();
                         for job in jobs {
-                            let permit = slots.clone().acquire_owned().await.expect("semaphore closed");
-                            let (pool, registry, cfg, wake) =
-                                (self.pool.clone(), self.registry.clone(), self.cfg.clone(), wake.clone());
+                            let permit = slots
+                                .clone()
+                                .acquire_owned()
+                                .await
+                                .expect("semaphore closed");
+                            let (pool, registry, cfg, wake) = (
+                                self.pool.clone(),
+                                self.registry.clone(),
+                                self.cfg.clone(),
+                                wake.clone(),
+                            );
                             inflight.spawn(async move {
                                 execute(&pool, &registry, &cfg, job).await;
                                 drop(permit);
@@ -175,7 +203,9 @@ impl Worker {
             inflight.abort_all();
             match store::release_worker(&self.pool, &self.cfg.id).await {
                 Ok(n) => tracing::warn!(jobs = n, "drain timed out, handed jobs back"),
-                Err(e) => tracing::error!(error = %e, "could not hand jobs back, leases will expire"),
+                Err(e) => {
+                    tracing::error!(error = %e, "could not hand jobs back, leases will expire")
+                }
             }
         }
         tracing::info!(worker = %self.cfg.id, "stopped");
@@ -231,7 +261,13 @@ async fn reaper(pool: PgPool, every: Duration) {
 
 /// keeps the lease alive while the handler runs. heartbeats at a third of the
 /// lease so one slow round trip doesn't cost us the job.
-async fn heartbeat(pool: PgPool, id: uuid::Uuid, lease: uuid::Uuid, ttl: Duration, lost: CancellationToken) {
+async fn heartbeat(
+    pool: PgPool,
+    id: uuid::Uuid,
+    lease: uuid::Uuid,
+    ttl: Duration,
+    lost: CancellationToken,
+) {
     let mut tick = tokio::time::interval(ttl / 3);
     tick.tick().await;
     loop {
@@ -286,11 +322,17 @@ async fn run_one(pool: &PgPool, registry: &Registry, cfg: &WorkerConfig, job: Jo
 
     let result = match registry.get(&kind) {
         // retrying won't make a handler appear
-        None => Err(JobError::permanent(format!("no handler registered for kind '{kind}'"))),
+        None => Err(JobError::permanent(format!(
+            "no handler registered for kind '{kind}'"
+        ))),
         // run the handler in its own task so a panic shows up as a JoinError
         // instead of taking the worker down with it
         Some(h) => {
-            let fut = h(JobCtx { job, lease_lost: lost.clone() }).in_current_span();
+            let fut = h(JobCtx {
+                job,
+                lease_lost: lost.clone(),
+            })
+            .in_current_span();
             match tokio::spawn(fut).await {
                 Ok(r) => r,
                 Err(e) if e.is_panic() => Err("handler panicked".into()),

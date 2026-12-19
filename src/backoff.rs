@@ -11,7 +11,10 @@ pub struct Backoff {
 
 impl Default for Backoff {
     fn default() -> Self {
-        Self { base: Duration::from_secs(1), max: Duration::from_secs(600) }
+        Self {
+            base: Duration::from_secs(1),
+            max: Duration::from_secs(600),
+        }
     }
 }
 
@@ -31,12 +34,18 @@ mod tests {
 
     #[test]
     fn grows_and_stays_in_band() {
-        let b = Backoff { base: Duration::from_secs(1), max: Duration::from_secs(60) };
+        let b = Backoff {
+            base: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+        };
         for attempt in 1..=10 {
             let full = Duration::from_secs((1u64 << (attempt - 1)).min(60));
             for _ in 0..200 {
                 let d = b.delay(attempt);
-                assert!(d >= full / 2 && d <= full, "attempt {attempt}: {d:?} outside {full:?}");
+                assert!(
+                    d >= full / 2 && d <= full,
+                    "attempt {attempt}: {d:?} outside {full:?}"
+                );
             }
         }
     }

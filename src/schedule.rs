@@ -46,7 +46,11 @@ pub fn next_after(expr: &str, after: DateTime<Utc>) -> Result<DateTime<Utc>, Sto
         .map_err(|e| StoreError::Invalid(format!("cron '{expr}' never fires: {e}")))
 }
 
-pub async fn upsert(pool: &PgPool, name: &str, spec: &ScheduleSpec) -> Result<Schedule, StoreError> {
+pub async fn upsert(
+    pool: &PgPool,
+    name: &str,
+    spec: &ScheduleSpec,
+) -> Result<Schedule, StoreError> {
     let next = next_after(&spec.cron, Utc::now())?;
     let s = sqlx::query_as::<_, Schedule>(
         "insert into schedules (name, cron, kind, queue, payload, next_run_at)
@@ -68,13 +72,18 @@ pub async fn upsert(pool: &PgPool, name: &str, spec: &ScheduleSpec) -> Result<Sc
 }
 
 pub async fn list(pool: &PgPool) -> Result<Vec<Schedule>, StoreError> {
-    Ok(sqlx::query_as::<_, Schedule>("select * from schedules order by name")
-        .fetch_all(pool)
-        .await?)
+    Ok(
+        sqlx::query_as::<_, Schedule>("select * from schedules order by name")
+            .fetch_all(pool)
+            .await?,
+    )
 }
 
 pub async fn delete(pool: &PgPool, name: &str) -> Result<(), StoreError> {
-    let r = sqlx::query("delete from schedules where name = $1").bind(name).execute(pool).await?;
+    let r = sqlx::query("delete from schedules where name = $1")
+        .bind(name)
+        .execute(pool)
+        .await?;
     if r.rows_affected() == 0 {
         return Err(StoreError::NotFound);
     }

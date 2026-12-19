@@ -41,7 +41,9 @@ pub async fn enqueue_on(conn: &mut PgConnection, new: &NewJob) -> Result<Enqueue
         return Err(StoreError::Invalid("kind is required".into()));
     }
     if new.max_attempts < 1 {
-        return Err(StoreError::Invalid("max_attempts must be at least 1".into()));
+        return Err(StoreError::Invalid(
+            "max_attempts must be at least 1".into(),
+        ));
     }
     // two tries: the live job we collided with can finish between our insert
     // and our select, and then there's nothing to return but room to insert
@@ -82,7 +84,9 @@ pub async fn enqueue_on(conn: &mut PgConnection, new: &NewJob) -> Result<Enqueue
             return Ok(Enqueued::Existing(job));
         }
     }
-    Err(StoreError::Invalid("unique key kept flipping, try again".into()))
+    Err(StoreError::Invalid(
+        "unique key kept flipping, try again".into(),
+    ))
 }
 
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<Job, StoreError> {
@@ -210,7 +214,12 @@ pub async fn fail(
 }
 
 /// push the lease out while the handler is still working. false = lease is gone.
-pub async fn heartbeat(pool: &PgPool, id: Uuid, lease: Uuid, extend: Duration) -> Result<bool, StoreError> {
+pub async fn heartbeat(
+    pool: &PgPool,
+    id: Uuid,
+    lease: Uuid,
+    extend: Duration,
+) -> Result<bool, StoreError> {
     let r = sqlx::query(
         "update jobs set lease_expires_at = now() + $3 * interval '1 millisecond'
          where id = $1 and lease_id = $2 and state = 'running'",
@@ -308,10 +317,17 @@ pub async fn sample_depth(pool: PgPool, every: Duration) {
     let mut t = tokio::time::interval(every);
     loop {
         t.tick().await;
-        let Ok(rows) = stats(&pool).await else { continue };
+        let Ok(rows) = stats(&pool).await else {
+            continue;
+        };
         let names: Vec<String> = rows.iter().map(|q| q.queue.clone()).collect();
         for q in rows {
-            for (state, n) in [("queued", q.queued), ("running", q.running), ("blocked", q.blocked), ("dead", q.dead)] {
+            for (state, n) in [
+                ("queued", q.queued),
+                ("running", q.running),
+                ("blocked", q.blocked),
+                ("dead", q.dead),
+            ] {
                 metrics::gauge!("conveyor_queue_depth", "queue" => q.queue.clone(), "state" => state).set(n as f64);
             }
         }

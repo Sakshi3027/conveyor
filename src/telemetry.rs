@@ -35,11 +35,17 @@ pub fn init(service: &str) -> anyhow::Result<Telemetry> {
     let fmt = tracing_subscriber::fmt::layer();
 
     let provider = if std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok() {
-        let exporter = opentelemetry_otlp::SpanExporter::builder().with_tonic().build()?;
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_tonic()
+            .build()?;
         Some(
             SdkTracerProvider::builder()
                 .with_batch_exporter(exporter)
-                .with_resource(Resource::builder().with_service_name(service.to_string()).build())
+                .with_resource(
+                    Resource::builder()
+                        .with_service_name(service.to_string())
+                        .build(),
+                )
                 .build(),
         )
     } else {
@@ -49,11 +55,17 @@ pub fn init(service: &str) -> anyhow::Result<Telemetry> {
         .as_ref()
         .map(|p| tracing_opentelemetry::layer().with_tracer(p.tracer("conveyor")));
 
-    tracing_subscriber::registry().with(filter).with(fmt).with(otel).init();
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt)
+        .with(otel)
+        .init();
 
     // seconds. jobs range from a few ms to minutes, so the buckets do too
     let metrics = PrometheusBuilder::new()
-        .set_buckets(&[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0])?
+        .set_buckets(&[
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
+        ])?
         .install_recorder()?;
 
     Ok(Telemetry { provider, metrics })

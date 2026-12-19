@@ -9,16 +9,19 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
+use metrics_exporter_prometheus::PrometheusHandle;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
-use metrics_exporter_prometheus::PrometheusHandle;
 use tower_http::trace::{DefaultMakeSpan, TraceLayer};
 use tracing::Level;
 use uuid::Uuid;
 
 pub fn router(pool: PgPool, metrics: PrometheusHandle) -> Router {
-    let metrics_route = Router::new().route("/metrics", get(move || std::future::ready(metrics.render())));
+    let metrics_route = Router::new().route(
+        "/metrics",
+        get(move || std::future::ready(metrics.render())),
+    );
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/jobs", post(enqueue).get(list))
@@ -29,7 +32,10 @@ pub fn router(pool: PgPool, metrics: PrometheusHandle) -> Router {
         .route("/workflows", post(create_workflow))
         .route("/workflows/{id}", get(get_workflow))
         .route("/schedules", get(list_schedules))
-        .route("/schedules/{name}", put(put_schedule).delete(delete_schedule))
+        .route(
+            "/schedules/{name}",
+            put(put_schedule).delete(delete_schedule),
+        )
         .with_state(pool)
         .merge(metrics_route)
         // info level so request spans survive the default filter; they're the
@@ -67,7 +73,10 @@ async fn enqueue(
     })
 }
 
-async fn get_job(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<Job>, StoreError> {
+async fn get_job(
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Job>, StoreError> {
     Ok(Json(store::get(&pool, id).await?))
 }
 
@@ -110,7 +119,10 @@ async fn put_schedule(
     Ok(Json(schedule::upsert(&pool, &name, &spec).await?))
 }
 
-async fn delete_schedule(State(pool): State<PgPool>, Path(name): Path<String>) -> Result<StatusCode, StoreError> {
+async fn delete_schedule(
+    State(pool): State<PgPool>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, StoreError> {
     schedule::delete(&pool, &name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -119,9 +131,15 @@ async fn create_workflow(
     State(pool): State<PgPool>,
     Json(new): Json<NewWorkflow>,
 ) -> Result<(StatusCode, Json<WorkflowView>), StoreError> {
-    Ok((StatusCode::CREATED, Json(workflow::create(&pool, &new).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(workflow::create(&pool, &new).await?),
+    ))
 }
 
-async fn get_workflow(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<WorkflowView>, StoreError> {
+async fn get_workflow(
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkflowView>, StoreError> {
     Ok(Json(workflow::get(&pool, id).await?))
 }
