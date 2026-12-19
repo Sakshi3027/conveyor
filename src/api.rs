@@ -96,8 +96,19 @@ async fn list(
     Ok(Json(jobs))
 }
 
-async fn cancel(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<Job>, StoreError> {
-    Ok(Json(store::cancel(&pool, id).await?))
+/// 200 when the job was cancelled on the spot, 202 when it's running and the
+/// worker has been asked to stop it
+async fn cancel(
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Job>), StoreError> {
+    let job = store::cancel(&pool, id).await?;
+    let code = if job.state == JobState::Running {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((code, Json(job)))
 }
 
 async fn retry(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<Job>, StoreError> {
