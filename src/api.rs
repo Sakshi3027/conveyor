@@ -1,6 +1,7 @@
 use crate::job::{Job, JobState, NewJob};
 use crate::schedule::{self, Schedule, ScheduleSpec};
 use crate::store::{self, StoreError};
+use crate::workflow::{self, NewWorkflow, WorkflowView};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -21,6 +22,8 @@ pub fn router(pool: PgPool) -> Router {
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/retry", post(retry))
         .route("/queues", get(queues))
+        .route("/workflows", post(create_workflow))
+        .route("/workflows/{id}", get(get_workflow))
         .route("/schedules", get(list_schedules))
         .route("/schedules/{name}", put(put_schedule).delete(delete_schedule))
         .with_state(pool)
@@ -102,4 +105,15 @@ async fn put_schedule(
 async fn delete_schedule(State(pool): State<PgPool>, Path(name): Path<String>) -> Result<StatusCode, StoreError> {
     schedule::delete(&pool, &name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_workflow(
+    State(pool): State<PgPool>,
+    Json(new): Json<NewWorkflow>,
+) -> Result<(StatusCode, Json<WorkflowView>), StoreError> {
+    Ok((StatusCode::CREATED, Json(workflow::create(&pool, &new).await?)))
+}
+
+async fn get_workflow(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<WorkflowView>, StoreError> {
+    Ok(Json(workflow::get(&pool, id).await?))
 }
