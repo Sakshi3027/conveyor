@@ -18,6 +18,8 @@ pub fn router(pool: PgPool) -> Router {
         .route("/jobs", post(enqueue).get(list))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/cancel", post(cancel))
+        .route("/jobs/{id}/retry", post(retry))
+        .route("/queues", get(queues))
         .with_state(pool)
 }
 
@@ -69,4 +71,12 @@ async fn list(
 
 async fn cancel(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<Job>, StoreError> {
     Ok(Json(store::cancel(&pool, id).await?))
+}
+
+async fn retry(State(pool): State<PgPool>, Path(id): Path<Uuid>) -> Result<Json<Job>, StoreError> {
+    Ok(Json(store::retry(&pool, id).await?))
+}
+
+async fn queues(State(pool): State<PgPool>) -> Result<Json<Vec<store::QueueStats>>, StoreError> {
+    Ok(Json(store::stats(&pool).await?))
 }
