@@ -19,6 +19,7 @@ jobs:
           --health-cmd "pg_isready -U conveyor" --health-interval 2s --health-retries 20
     env:
       DATABASE_URL: postgres://conveyor:conveyor@localhost:5432/conveyor
+      PROPTEST_CASES: 256
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
