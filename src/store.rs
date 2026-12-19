@@ -89,6 +89,53 @@ pub async fn enqueue_on(conn: &mut PgConnection, new: &NewJob) -> Result<Enqueue
     ))
 }
 
+/// many jobs in one round trip. no unique keys here: batch is for bulk loads,
+/// where dedupe would turn into a row-by-row loop anyway.
+pub async fn enqueue_batch(pool: &PgPool, jobs: &[NewJob]) -> Result<u64, StoreError> {
+    if jobs.is_empty() || jobs.len() > 10_000 {
+        return Err(StoreError::Invalid(
+            "batch must hold 1 to 10000 jobs".into(),
+        ));
+    }
+    if let Some(j) = jobs
+        .iter()
+        .find(|j| j.kind.trim().is_empty() || j.max_attempts < 1 || j.unique_key.is_some())
+    {
+        return Err(StoreError::Invalid(format!(
+            "every job needs a kind and max_attempts >= 1, and no unique_key (offender: '{}')",
+            j.kind
+        )));
+    }
+    let ids: Vec<Uuid> = jobs.iter().map(|_| Uuid::new_v4()).collect();
+    let queues: Vec<&str> = jobs.iter().map(|j| j.queue.as_str()).collect();
+    let kinds: Vec<&str> = jobs.iter().map(|j| j.kind.as_str()).collect();
+    let payloads: Vec<&serde_json::Value> = jobs.iter().map(|j| &j.payload).collect();
+    let attempts: Vec<i32> = jobs.iter().map(|j| j.max_attempts).collect();
+    let priorities: Vec<i16> = jobs.iter().map(|j| j.priority).collect();
+    let r = sqlx::query(
+        "insert into jobs (id, queue, kind, payload, max_attempts, priority, trace_context)
+         select *, $7 from unnest($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::int[], $6::smallint[])",
+    )
+    .bind(&ids)
+    .bind(&queues)
+    .bind(&kinds)
+    .bind(&payloads)
+    .bind(&attempts)
+    .bind(&priorities)
+    .bind(crate::telemetry::current_traceparent())
+    .execute(pool)
+    .await?;
+    let mut per: std::collections::HashMap<(&str, &str), u64> = Default::default();
+    for j in jobs {
+        *per.entry((j.queue.as_str(), j.kind.as_str())).or_default() += 1;
+    }
+    for ((queue, kind), n) in per {
+        metrics::counter!("conveyor_jobs_enqueued_total", "queue" => queue.to_string(), "kind" => kind.to_string())
+            .increment(n);
+    }
+    Ok(r.rows_affected())
+}
+
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<Job, StoreError> {
     sqlx::query_as::<_, Job>("select * from jobs where id = $1")
         .bind(id)

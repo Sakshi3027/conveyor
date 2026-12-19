@@ -25,6 +25,7 @@ pub fn router(pool: PgPool, metrics: PrometheusHandle) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/jobs", post(enqueue).get(list))
+        .route("/jobs/batch", post(enqueue_batch))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/retry", post(retry))
@@ -142,4 +143,12 @@ async fn get_workflow(
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowView>, StoreError> {
     Ok(Json(workflow::get(&pool, id).await?))
+}
+
+async fn enqueue_batch(
+    State(pool): State<PgPool>,
+    Json(jobs): Json<Vec<NewJob>>,
+) -> Result<(StatusCode, Json<serde_json::Value>), StoreError> {
+    let n = store::enqueue_batch(&pool, &jobs).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "enqueued": n }))))
 }
