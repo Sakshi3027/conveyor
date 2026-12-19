@@ -26,6 +26,7 @@ async fn main() -> anyhow::Result<()> {
             queue: queue.clone(),
             concurrency: *concurrency,
             lease: cfg.lease,
+            batch_completions: cfg.batch_completions,
             ..Default::default()
         };
         let w = Worker::new(pool.clone(), demo::registry(), wcfg);

@@ -1,4 +1,5 @@
 use crate::backoff::Backoff;
+use crate::completer::Completer;
 use crate::job::Job;
 use crate::limits::{self, LimitedKinds};
 use crate::store;
@@ -193,6 +194,8 @@ pub struct WorkerConfig {
     /// after a cancel request, how long a handler gets to stop on its own
     /// before its task is aborted
     pub cancel_grace: Duration,
+    /// share one update between jobs that finish at about the same time
+    pub batch_completions: bool,
 }
 
 impl Default for WorkerConfig {
@@ -207,6 +210,7 @@ impl Default for WorkerConfig {
             reap_interval: Duration::from_secs(5),
             claim_linger: Duration::from_millis(5),
             cancel_grace: Duration::from_secs(5),
+            batch_completions: true,
         }
     }
 }
@@ -240,6 +244,12 @@ impl Worker {
         let wake = Arc::new(Notify::new());
         let mut inflight = JoinSet::new();
         let running: Running = Default::default();
+        let (completer, _completer_task) = if self.cfg.batch_completions {
+            let (c, t) = Completer::spawn(self.pool.clone(), 256);
+            (Some(c), Some(AbortOnDrop(t)))
+        } else {
+            (None, None)
+        };
         tracing::info!(worker = %self.cfg.id, queue = %self.cfg.queue, "worker started");
 
         if let Err(e) = self.limited.refresh(&self.pool).await {
@@ -308,12 +318,14 @@ impl Worker {
                                 running.clone(),
                                 self.limited.clone(),
                             );
+                            let completer = completer.clone();
                             inflight.spawn(async move {
                                 let env = Env {
                                     pool: &pool,
                                     registry: &registry,
                                     cfg: &cfg,
                                     limited: &limited,
+                                    completer: completer.as_ref(),
                                 };
                                 execute(env, &running, job).await;
                                 drop(permit);
@@ -461,6 +473,7 @@ struct Env<'a> {
     registry: &'a Registry,
     cfg: &'a WorkerConfig,
     limited: &'a LimitedKinds,
+    completer: Option<&'a Completer>,
 }
 
 async fn execute(env: Env<'_>, running: &Running, job: Job) {
@@ -492,8 +505,10 @@ async fn run_one(env: Env<'_>, job: Job, cancel: CancellationToken) {
         registry,
         cfg,
         limited,
+        completer,
     } = env;
     let id = job.id;
+    let in_workflow = job.workflow_id.is_some();
     let kind = job.kind.clone();
     let queue = job.queue.clone();
     let attempts = job.attempts;
@@ -590,6 +605,11 @@ async fn run_one(env: Env<'_>, job: Job, cancel: CancellationToken) {
     } else {
         match &result {
             // a handler that finished its work despite a cancel still finished
+            Ok(()) if completer.is_some() && !in_workflow => completer
+                .unwrap()
+                .complete(id, lease, result_value)
+                .await
+                .map_err(store::StoreError::Invalid),
             Ok(()) => {
                 let mut conn = match pool.acquire().await {
                     Ok(c) => c,
