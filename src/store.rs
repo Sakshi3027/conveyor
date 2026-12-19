@@ -462,6 +462,9 @@ pub async fn sample_depth(pool: PgPool, every: Duration) {
     let mut t = tokio::time::interval(every);
     loop {
         t.tick().await;
+        if pool.is_closed() {
+            return;
+        }
         let Ok(rows) = stats(&pool).await else {
             continue;
         };

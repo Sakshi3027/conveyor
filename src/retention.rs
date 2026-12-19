@@ -154,6 +154,9 @@ pub async fn run(pool: PgPool, r: Retention, every: Duration) {
     let mut t = tokio::time::interval(every);
     loop {
         t.tick().await;
+        if pool.is_closed() {
+            return;
+        }
         match tick(&pool, &r).await {
             Ok(0) => {}
             Ok(n) => {

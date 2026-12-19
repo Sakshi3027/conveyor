@@ -124,6 +124,9 @@ pub async fn run(pool: PgPool, every: Duration) {
     let mut t = tokio::time::interval(every);
     loop {
         t.tick().await;
+        if pool.is_closed() {
+            return;
+        }
         match tick(&pool).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(fired = n, "schedules fired"),
