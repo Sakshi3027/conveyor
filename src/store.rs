@@ -280,3 +280,21 @@ pub async fn stats(pool: &PgPool) -> Result<Vec<QueueStats>, StoreError> {
     .await?;
     Ok(rows)
 }
+
+/// give back every job a worker still holds, e.g. when it's shutting down.
+/// the attempt still counts: the handler did start, and might have done half
+/// of whatever it does.
+pub async fn release_worker(pool: &PgPool, worker: &str) -> Result<u64, StoreError> {
+    let r = sqlx::query(
+        "update jobs set
+            state = case when attempts >= max_attempts then 'dead'::job_state else 'queued' end,
+            finished_at = case when attempts >= max_attempts then now() end,
+            run_at = now(), last_error = 'worker shut down mid job',
+            locked_by = null, lease_id = null, lease_expires_at = null, updated_at = now()
+         where state = 'running' and locked_by = $1",
+    )
+    .bind(worker)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
+}

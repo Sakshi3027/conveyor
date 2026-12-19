@@ -6,7 +6,9 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use sqlx::postgres::PgListener;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 /// what a handler gets: the job row as it was claimed, plus a token that fires
@@ -90,7 +92,7 @@ impl Default for WorkerConfig {
             id: format!("worker-{}", &uuid::Uuid::new_v4().to_string()[..8]),
             queues: vec!["default".into()],
             concurrency: 8,
-            poll_interval: Duration::from_millis(500),
+            poll_interval: Duration::from_secs(2),
             backoff: Backoff::default(),
             lease: Duration::from_secs(30),
             reap_interval: Duration::from_secs(5),
@@ -109,41 +111,101 @@ impl Worker {
         Self { pool, registry: Arc::new(registry), cfg: Arc::new(cfg) }
     }
 
-    pub async fn run(self) {
+    /// runs until `shutdown` fires, then stops claiming and gives in-flight
+    /// jobs up to `drain` to finish. anything still running after that is
+    /// handed back to the queue so another worker can pick it up right away
+    /// instead of waiting for the lease to run out.
+    pub async fn run(self, shutdown: CancellationToken, drain: Duration) {
         let slots = Arc::new(Semaphore::new(self.cfg.concurrency));
+        let wake = Arc::new(Notify::new());
+        let mut inflight = JoinSet::new();
         tracing::info!(worker = %self.cfg.id, queues = ?self.cfg.queues, "worker started");
+
         tokio::spawn(reaper(self.pool.clone(), self.cfg.reap_interval));
-        loop {
-            // only claim as many jobs as we have free slots, otherwise jobs sit
-            // locked to us while some other worker is idle
+        tokio::spawn(listen(self.pool.clone(), self.cfg.queues.clone(), wake.clone()));
+
+        while !shutdown.is_cancelled() {
+            // reap finished tasks so the set doesn't grow forever
+            while inflight.try_join_next().is_some() {}
+
             let free = slots.available_permits();
-            if free == 0 {
-                tokio::time::sleep(self.cfg.poll_interval).await;
-                continue;
-            }
-            let claimed =
-                store::claim(&self.pool, &self.cfg.queues, &self.cfg.id, free as i64, self.cfg.lease).await;
-            let jobs = match claimed {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::warn!(error = %e, "claim failed");
-                    tokio::time::sleep(self.cfg.poll_interval).await;
-                    continue;
+            let mut claimed = 0;
+            if free > 0 {
+                let res =
+                    store::claim(&self.pool, &self.cfg.queues, &self.cfg.id, free as i64, self.cfg.lease).await;
+                match res {
+                    Ok(jobs) => {
+                        claimed = jobs.len();
+                        for job in jobs {
+                            let permit = slots.clone().acquire_owned().await.expect("semaphore closed");
+                            let (pool, registry, cfg, wake) =
+                                (self.pool.clone(), self.registry.clone(), self.cfg.clone(), wake.clone());
+                            inflight.spawn(async move {
+                                execute(&pool, &registry, &cfg, job).await;
+                                drop(permit);
+                                // a slot just opened up, go look for more work
+                                wake.notify_one();
+                            });
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "claim failed"),
                 }
-            };
-            if jobs.is_empty() {
-                tokio::time::sleep(self.cfg.poll_interval).await;
+            }
+            // got a full batch: there's probably more waiting, loop straight away
+            if claimed > 0 && claimed == free {
                 continue;
             }
-            for job in jobs {
-                let permit = slots.clone().acquire_owned().await.expect("semaphore closed");
-                let pool = self.pool.clone();
-                let registry = self.registry.clone();
-                let cfg = self.cfg.clone();
-                tokio::spawn(async move {
-                    execute(&pool, &registry, &cfg, job).await;
-                    drop(permit);
-                });
+            // otherwise sleep until notified, a slot frees up, or the poll
+            // timer runs out (the timer covers missed notifications and
+            // delayed jobs becoming due)
+            tokio::select! {
+                _ = wake.notified() => {}
+                _ = tokio::time::sleep(self.cfg.poll_interval) => {}
+                _ = shutdown.cancelled() => {}
+            }
+        }
+
+        tracing::info!(worker = %self.cfg.id, running = inflight.len(), "draining");
+        let drained = tokio::time::timeout(drain, async {
+            while inflight.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            inflight.abort_all();
+            match store::release_worker(&self.pool, &self.cfg.id).await {
+                Ok(n) => tracing::warn!(jobs = n, "drain timed out, handed jobs back"),
+                Err(e) => tracing::error!(error = %e, "could not hand jobs back, leases will expire"),
+            }
+        }
+        tracing::info!(worker = %self.cfg.id, "stopped");
+    }
+}
+
+/// LISTEN for ready jobs on our queues. reconnects if the connection drops;
+/// polling keeps things moving in the meantime.
+async fn listen(pool: PgPool, queues: Vec<String>, wake: Arc<Notify>) {
+    loop {
+        let mut listener = match PgListener::connect_with(&pool).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "listen connect failed");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        if let Err(e) = listener.listen("conveyor_ready").await {
+            tracing::warn!(error = %e, "listen failed");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        loop {
+            match listener.recv().await {
+                Ok(n) if queues.iter().any(|q| q == n.payload()) => wake.notify_one(),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "listener dropped");
+                    break;
+                }
             }
         }
     }
