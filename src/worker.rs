@@ -84,25 +84,28 @@ impl Registry {
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
     pub id: String,
-    pub queues: Vec<String>,
+    pub queue: String,
     pub concurrency: usize,
     pub poll_interval: Duration,
     pub backoff: Backoff,
     /// how long a claim is good for without a heartbeat
     pub lease: Duration,
     pub reap_interval: Duration,
+    /// how long a busy worker waits to batch up claims
+    pub claim_linger: Duration,
 }
 
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             id: format!("worker-{}", &uuid::Uuid::new_v4().to_string()[..8]),
-            queues: vec!["default".into()],
+            queue: "default".into(),
             concurrency: 8,
             poll_interval: Duration::from_secs(2),
             backoff: Backoff::default(),
             lease: Duration::from_secs(30),
             reap_interval: Duration::from_secs(5),
+            claim_linger: Duration::from_millis(5),
         }
     }
 }
@@ -130,25 +133,43 @@ impl Worker {
         let slots = Arc::new(Semaphore::new(self.cfg.concurrency));
         let wake = Arc::new(Notify::new());
         let mut inflight = JoinSet::new();
-        tracing::info!(worker = %self.cfg.id, queues = ?self.cfg.queues, "worker started");
+        tracing::info!(worker = %self.cfg.id, queue = %self.cfg.queue, "worker started");
 
-        tokio::spawn(reaper(self.pool.clone(), self.cfg.reap_interval));
-        tokio::spawn(listen(
+        // background helpers live exactly as long as this worker
+        let _reaper = AbortOnDrop(tokio::spawn(reaper(
             self.pool.clone(),
-            self.cfg.queues.clone(),
+            self.cfg.reap_interval,
+        )));
+        let _listen = AbortOnDrop(tokio::spawn(listen(
+            self.pool.clone(),
+            self.cfg.queue.clone(),
             wake.clone(),
-        ));
+        )));
 
         while !shutdown.is_cancelled() {
             // reap finished tasks so the set doesn't grow forever
             while inflight.try_join_next().is_some() {}
 
-            let free = slots.available_permits();
+            // claiming is one round trip no matter how many rows it returns.
+            // under load, slots free up one at a time, and claiming each one
+            // on its own makes this loop the bottleneck. so when we're busy
+            // and only a couple of slots are open, wait a moment and claim
+            // them together. an idle worker still claims straight away.
+            let mut free = slots.available_permits();
+            let batch = (self.cfg.concurrency / 4).max(1);
+            if free > 0 && free < batch && !inflight.is_empty() {
+                tokio::select! {
+                    _ = tokio::time::sleep(self.cfg.claim_linger) => {}
+                    _ = shutdown.cancelled() => {}
+                }
+                while inflight.try_join_next().is_some() {}
+                free = slots.available_permits();
+            }
             let mut claimed = 0;
             if free > 0 {
                 let res = store::claim(
                     &self.pool,
-                    &self.cfg.queues,
+                    &self.cfg.queue,
                     &self.cfg.id,
                     free as i64,
                     self.cfg.lease,
@@ -212,10 +233,10 @@ impl Worker {
     }
 }
 
-/// LISTEN for ready jobs on our queues. reconnects if the connection drops;
+/// LISTEN for ready jobs on our queue. reconnects if the connection drops;
 /// polling keeps things moving in the meantime.
-async fn listen(pool: PgPool, queues: Vec<String>, wake: Arc<Notify>) {
-    loop {
+async fn listen(pool: PgPool, queue: String, wake: Arc<Notify>) {
+    while !pool.is_closed() {
         let mut listener = match PgListener::connect_with(&pool).await {
             Ok(l) => l,
             Err(e) => {
@@ -231,7 +252,7 @@ async fn listen(pool: PgPool, queues: Vec<String>, wake: Arc<Notify>) {
         }
         loop {
             match listener.recv().await {
-                Ok(n) if queues.iter().any(|q| q == n.payload()) => wake.notify_one(),
+                Ok(n) if n.payload() == queue => wake.notify_one(),
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, "listener dropped");
