@@ -235,7 +235,7 @@ async fn higher_priority_first_then_oldest(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn cancel_only_before_pickup(pool: PgPool) {
+async fn cancel_queued_now_and_running_by_request(pool: PgPool) {
     let a = store::enqueue(&pool, &job("noop")).await.unwrap().job().id;
     assert_eq!(
         store::cancel(&pool, a).await.unwrap().state,
@@ -243,11 +243,46 @@ async fn cancel_only_before_pickup(pool: PgPool) {
     );
 
     let b = store::enqueue(&pool, &job("noop")).await.unwrap().job().id;
-    store::claim(&pool, "default", "w", 1, LEASE).await.unwrap();
+    let c = store::claim(&pool, "default", "w", 1, LEASE)
+        .await
+        .unwrap()
+        .remove(0);
+    // still running, but flagged
+    let flagged = store::cancel(&pool, b).await.unwrap();
+    assert_eq!(flagged.state, JobState::Running);
+    assert!(flagged.cancel_requested_at.is_some());
+    assert_eq!(
+        store::heartbeat_status(&pool, b, c.lease_id.unwrap(), LEASE)
+            .await
+            .unwrap(),
+        store::Beat::CancelRequested
+    );
+    assert!(store::finish_cancelled(&pool, b, c.lease_id.unwrap())
+        .await
+        .unwrap());
+    assert_eq!(
+        store::get(&pool, b).await.unwrap().state,
+        JobState::Cancelled
+    );
+
+    // finished jobs can't be cancelled
     assert!(matches!(
         store::cancel(&pool, b).await,
-        Err(store::StoreError::WrongState(JobState::Running))
+        Err(store::StoreError::WrongState(JobState::Cancelled))
     ));
+}
+
+#[sqlx::test]
+async fn a_cancelled_job_whose_worker_died_is_not_retried(pool: PgPool) {
+    let id = store::enqueue(&pool, &job("noop")).await.unwrap().job().id;
+    store::claim(&pool, "default", "w", 1, LEASE).await.unwrap();
+    store::cancel(&pool, id).await.unwrap();
+    force_expire(&pool).await;
+    store::reap_expired(&pool).await.unwrap();
+    assert_eq!(
+        store::get(&pool, id).await.unwrap().state,
+        JobState::Cancelled
+    );
 }
 
 #[sqlx::test]
