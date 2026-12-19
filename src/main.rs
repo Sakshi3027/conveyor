@@ -1,4 +1,11 @@
-use conveyor::{api, config::Config, db, demo, schedule, worker::{Worker, WorkerConfig}};
+use conveyor::{
+    api,
+    config::Config,
+    db, demo, schedule,
+    worker::{Worker, WorkerConfig},
+};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -7,23 +14,65 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let cfg = Config::from_env();
+    let cfg = Config::from_env()?;
     let pool = db::connect(&cfg.database_url, cfg.max_connections).await?;
     tracing::info!("migrations applied");
 
-    if cfg.workers > 0 {
+    let shutdown = CancellationToken::new();
+    tokio::spawn(wait_for_signal(shutdown.clone()));
+
+    // one worker per queue so a flood on one queue can't starve the others
+    let mut workers = Vec::new();
+    for (queue, concurrency) in &cfg.queues {
         let wcfg = WorkerConfig {
-            concurrency: cfg.workers,
-            lease: std::time::Duration::from_millis(cfg.lease_ms),
+            id: format!("{}-{}-{}", hostname(), queue, std::process::id()),
+            queues: vec![queue.clone()],
+            concurrency: *concurrency,
+            lease: cfg.lease,
             ..Default::default()
         };
-        tokio::spawn(schedule::run(pool.clone(), std::time::Duration::from_secs(1)));
-        tokio::spawn(Worker::new(pool.clone(), demo::registry(), wcfg).run());
+        let w = Worker::new(pool.clone(), demo::registry(), wcfg);
+        workers.push(tokio::spawn(w.run(shutdown.clone(), cfg.drain)));
+    }
+    if !cfg.queues.is_empty() {
+        tokio::spawn(schedule::run(pool.clone(), Duration::from_secs(1)));
     }
 
-    let app = api::router(pool);
+    let app = api::router(pool.clone());
     let listener = tokio::net::TcpListener::bind(&cfg.addr).await?;
     tracing::info!(addr = %cfg.addr, "listening");
-    axum::serve(listener, app).await?;
+    let stop = shutdown.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await?;
+
+    for w in workers {
+        let _ = w.await;
+    }
+    pool.close().await;
+    tracing::info!("bye");
     Ok(())
+}
+
+async fn wait_for_signal(token: CancellationToken) {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    let term = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("sigterm handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+    tracing::info!("shutting down");
+    token.cancel();
+}
+
+fn hostname() -> String {
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into())
 }
