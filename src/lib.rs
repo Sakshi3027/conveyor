@@ -1,5 +1,6 @@
 pub mod api;
 pub mod backoff;
+pub mod client;
 pub mod completer;
 pub mod config;
 pub mod db;
