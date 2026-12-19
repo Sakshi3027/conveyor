@@ -1,4 +1,5 @@
 use crate::job::{Job, JobState, NewJob};
+use crate::limits::{self, Limit, LimitSpec};
 use crate::schedule::{self, Schedule, ScheduleSpec};
 use crate::store::{self, StoreError};
 use crate::workflow::{self, NewWorkflow, WorkflowView};
@@ -32,6 +33,8 @@ pub fn router(pool: PgPool, metrics: PrometheusHandle) -> Router {
         .route("/queues", get(queues))
         .route("/workflows", post(create_workflow))
         .route("/workflows/{id}", get(get_workflow))
+        .route("/limits", get(list_limits))
+        .route("/limits/{kind}", put(put_limit).delete(delete_limit))
         .route("/schedules", get(list_schedules))
         .route(
             "/schedules/{name}",
@@ -162,4 +165,24 @@ async fn enqueue_batch(
 ) -> Result<(StatusCode, Json<serde_json::Value>), StoreError> {
     let n = store::enqueue_batch(&pool, &jobs).await?;
     Ok((StatusCode::CREATED, Json(json!({ "enqueued": n }))))
+}
+
+async fn list_limits(State(pool): State<PgPool>) -> Result<Json<Vec<Limit>>, StoreError> {
+    Ok(Json(limits::list(&pool).await?))
+}
+
+async fn put_limit(
+    State(pool): State<PgPool>,
+    Path(kind): Path<String>,
+    Json(spec): Json<LimitSpec>,
+) -> Result<Json<Limit>, StoreError> {
+    Ok(Json(limits::set(&pool, &kind, &spec).await?))
+}
+
+async fn delete_limit(
+    State(pool): State<PgPool>,
+    Path(kind): Path<String>,
+) -> Result<StatusCode, StoreError> {
+    limits::delete(&pool, &kind).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -1,5 +1,6 @@
 use crate::backoff::Backoff;
 use crate::job::Job;
+use crate::limits::{self, LimitedKinds};
 use crate::store;
 use futures::future::BoxFuture;
 use sqlx::postgres::PgListener;
@@ -217,6 +218,7 @@ pub struct Worker {
     pool: PgPool,
     registry: Arc<Registry>,
     cfg: Arc<WorkerConfig>,
+    limited: LimitedKinds,
 }
 
 impl Worker {
@@ -225,6 +227,7 @@ impl Worker {
             pool,
             registry: Arc::new(registry),
             cfg: Arc::new(cfg),
+            limited: LimitedKinds::default(),
         }
     }
 
@@ -239,6 +242,14 @@ impl Worker {
         let running: Running = Default::default();
         tracing::info!(worker = %self.cfg.id, queue = %self.cfg.queue, "worker started");
 
+        if let Err(e) = self.limited.refresh(&self.pool).await {
+            tracing::warn!(error = %e, "could not load rate limits, will retry");
+        }
+        let _limits = AbortOnDrop(tokio::spawn(
+            self.limited
+                .clone()
+                .keep_fresh(self.pool.clone(), Duration::from_secs(2)),
+        ));
         // background helpers live exactly as long as this worker
         let _reaper = AbortOnDrop(tokio::spawn(reaper(
             self.pool.clone(),
@@ -289,15 +300,22 @@ impl Worker {
                                 .acquire_owned()
                                 .await
                                 .expect("semaphore closed");
-                            let (pool, registry, cfg, wake, running) = (
+                            let (pool, registry, cfg, wake, running, limited) = (
                                 self.pool.clone(),
                                 self.registry.clone(),
                                 self.cfg.clone(),
                                 wake.clone(),
                                 running.clone(),
+                                self.limited.clone(),
                             );
                             inflight.spawn(async move {
-                                execute(&pool, &registry, &cfg, &running, job).await;
+                                let env = Env {
+                                    pool: &pool,
+                                    registry: &registry,
+                                    cfg: &cfg,
+                                    limited: &limited,
+                                };
+                                execute(env, &running, job).await;
                                 drop(permit);
                                 // a slot just opened up, go look for more work
                                 wake.notify_one();
@@ -436,13 +454,16 @@ async fn heartbeat(
     }
 }
 
-async fn execute(
-    pool: &PgPool,
-    registry: &Registry,
-    cfg: &WorkerConfig,
-    running: &Running,
-    job: Job,
-) {
+/// what a job run needs from its worker
+#[derive(Clone, Copy)]
+struct Env<'a> {
+    pool: &'a PgPool,
+    registry: &'a Registry,
+    cfg: &'a WorkerConfig,
+    limited: &'a LimitedKinds,
+}
+
+async fn execute(env: Env<'_>, running: &Running, job: Job) {
     let span = tracing::info_span!(
         "job",
         otel.name = %format!("job {}", job.kind),
@@ -461,19 +482,17 @@ async fn execute(
         cancel.cancel();
     }
     running.lock().unwrap().insert(id, cancel.clone());
-    run_one(pool, registry, cfg, job, cancel)
-        .instrument(span)
-        .await;
+    run_one(env, job, cancel).instrument(span).await;
     running.lock().unwrap().remove(&id);
 }
 
-async fn run_one(
-    pool: &PgPool,
-    registry: &Registry,
-    cfg: &WorkerConfig,
-    job: Job,
-    cancel: CancellationToken,
-) {
+async fn run_one(env: Env<'_>, job: Job, cancel: CancellationToken) {
+    let Env {
+        pool,
+        registry,
+        cfg,
+        limited,
+    } = env;
     let id = job.id;
     let kind = job.kind.clone();
     let queue = job.queue.clone();
@@ -487,6 +506,26 @@ async fn run_one(
     if let Some(started) = job.started_at {
         let waited = (started - job.run_at).num_milliseconds().max(0) as f64 / 1000.0;
         metrics::histogram!("conveyor_job_wait_seconds", "queue" => queue.clone()).record(waited);
+    }
+
+    if limited.contains(&kind) {
+        match limits::take(pool, &kind).await {
+            Ok(None) => {}
+            Ok(Some(wait)) => {
+                // spread the deferred jobs out a little so they don't all
+                // come back for the same token at the same instant
+                let wait = wait + wait.mul_f64(fastrand::f64() * 0.5) + Duration::from_millis(5);
+                if let Err(e) = limits::defer(pool, id, lease, wait).await {
+                    tracing::warn!(%id, error = %e, "could not defer throttled job, its lease will expire");
+                }
+                tracing::Span::current().record("job.outcome", "throttled");
+                metrics::counter!("conveyor_jobs_throttled_total", "queue" => queue, "kind" => kind).increment(1);
+                return;
+            }
+            // if the limit table is unreachable, so is the job table; let
+            // the usual paths deal with it rather than guessing
+            Err(e) => tracing::warn!(%id, error = %e, "rate limit check failed, running anyway"),
+        }
     }
 
     let lost = CancellationToken::new();
