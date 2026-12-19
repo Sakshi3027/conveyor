@@ -22,8 +22,25 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops"
+          "unit": "ops",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#5794f2"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#5794f2",
+                "value": null
+              }
+            ]
+          }
         }
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area"
       },
       "targets": [
         {
@@ -46,12 +63,29 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#5794f2"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#5794f2",
+                "value": null
+              }
+            ]
+          }
         }
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area"
       },
       "targets": [
         {
-          "expr": "sum(conveyor_queue_depth{state=\"queued\"})",
+          "expr": "sum(max by (queue) (conveyor_queue_depth{state=\"queued\"}))",
           "refId": "A"
         }
       ]
@@ -70,8 +104,25 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s"
+          "unit": "s",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#5794f2"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#5794f2",
+                "value": null
+              }
+            ]
+          }
         }
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area"
       },
       "targets": [
         {
@@ -94,12 +145,29 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#f2495c"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#f2495c",
+                "value": null
+              }
+            ]
+          }
         }
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area"
       },
       "targets": [
         {
-          "expr": "sum(conveyor_queue_depth{state=\"dead\"})",
+          "expr": "sum(max by (queue) (conveyor_queue_depth{state=\"dead\"}))",
           "refId": "A"
         }
       ]
@@ -156,7 +224,7 @@
       },
       "targets": [
         {
-          "expr": "sum by (queue, state) (conveyor_queue_depth{state=~\"queued|running|blocked\"})",
+          "expr": "max by (queue, state) (conveyor_queue_depth{state=~\"queued|running|blocked\"})",
           "legendFormat": "{{queue}} {{state}}",
           "refId": "A"
         }
