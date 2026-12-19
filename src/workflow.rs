@@ -42,6 +42,8 @@ pub struct Workflow {
     pub id: Uuid,
     pub name: String,
     pub state: String,
+    /// step -> the steps it depends on
+    pub graph: serde_json::Value,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }
@@ -120,11 +122,17 @@ pub fn validate(steps: &[NewStep]) -> Result<Vec<usize>, StoreError> {
 pub async fn create(pool: &PgPool, new: &NewWorkflow) -> Result<WorkflowView, StoreError> {
     let order = validate(&new.steps)?;
     let mut tx = pool.begin().await?;
+    let graph: serde_json::Map<String, serde_json::Value> = new
+        .steps
+        .iter()
+        .map(|s| (s.key.clone(), serde_json::json!(s.depends_on)))
+        .collect();
     let wf = sqlx::query_as::<_, Workflow>(
-        "insert into workflows (id, name) values ($1, $2) returning *",
+        "insert into workflows (id, name, graph) values ($1, $2, $3) returning *",
     )
     .bind(Uuid::new_v4())
     .bind(&new.name)
+    .bind(serde_json::Value::Object(graph))
     .fetch_one(&mut *tx)
     .await?;
 
