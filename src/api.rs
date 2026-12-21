@@ -23,7 +23,11 @@ pub fn router(pool: PgPool, metrics: PrometheusHandle) -> Router {
         "/metrics",
         get(move || std::future::ready(metrics.render())),
     );
-    Router::new()
+    let fault_rate = crate::fault::rate();
+    if fault_rate > 0.0 {
+        tracing::warn!(rate = fault_rate, "fault injection is on");
+    }
+    let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         // a small dashboard, one static page that polls this same api
         .route(
@@ -49,7 +53,14 @@ pub fn router(pool: PgPool, metrics: PrometheusHandle) -> Router {
         .merge(metrics_route)
         // info level so request spans survive the default filter; they're the
         // parents of every job span, so losing them loses the whole trace
-        .layer(TraceLayer::new_for_http().make_span_with(DefaultMakeSpan::new().level(Level::INFO)))
+        .layer(TraceLayer::new_for_http().make_span_with(DefaultMakeSpan::new().level(Level::INFO)));
+    if fault_rate > 0.0 {
+        app.layer(axum::middleware::from_fn(move |req, next| {
+            crate::fault::inject(fault_rate, req, next)
+        }))
+    } else {
+        app
+    }
 }
 
 impl IntoResponse for StoreError {

@@ -5,6 +5,7 @@ pub mod completer;
 pub mod config;
 pub mod db;
 pub mod demo;
+pub mod fault;
 pub mod job;
 pub mod limits;
 pub mod retention;
